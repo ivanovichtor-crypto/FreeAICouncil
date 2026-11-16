@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.env
+*.sqlite3
+*.db
+# Temporary files
+.sharrowkin/
+pip-metadata-*/
+pip-unpack-*/
+pytest-of-*/
+*.whl
+
+# SQLite temporary files
+*.db-shm
+*.db-wal

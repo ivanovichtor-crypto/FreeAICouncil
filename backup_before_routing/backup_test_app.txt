@@ -1,0 +1,52 @@
+import asyncio
+import pytest
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from app.main import create_app
+from app.config import Settings
+from app.ai import AIResult, AIError
+
+class FakeAI:
+    def __init__(self, outcomes=None): self.outcomes=outcomes or {}; self.calls=[]
+    async def generate(self,provider,model,api_key,system,prompt,max_tokens):
+        self.calls.append((provider,model,prompt))
+        value=self.outcomes.get(provider,'answer-'+provider)
+        if isinstance(value,Exception): raise value
+        await asyncio.sleep(0)
+        return AIResult(value,provider,model)
+    async def close(self):pass
+
+@pytest_asyncio.fixture
+async def client(tmp_path):
+    s=Settings(database_url=f'sqlite+aiosqlite:///{tmp_path}/test.db',groq_api_key='g',openrouter_api_key='o',gemini_api_key='x')
+    fake=FakeAI(); app=create_app(s,fake)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app),base_url='http://127.0.0.1:8000') as c: yield c,fake
+
+@pytest.mark.asyncio
+async def test_completed(client):
+    c,f=client;r=await c.post('/api/council',json={'question':'Q'});assert r.status_code==202
+    sid=r.json()['session_id']
+    for _ in range(30):
+        d=(await c.get('/api/council/'+sid)).json()
+        if d['status'] in {'completed','partial','failed'}:break
+        await asyncio.sleep(.02)
+    assert d['status']=='completed';assert d['judge']['status']=='succeeded';assert len(f.calls)==4
+
+@pytest.mark.asyncio
+async def test_partial_and_retry(client):
+    c,f=client;f.outcomes={'groq':AIError('provider_error','x')}
+    sid=(await c.post('/api/council',json={'question':'Q'})).json()['session_id']
+    for _ in range(30):
+        d=(await c.get('/api/council/'+sid)).json()
+        if d['status'] in {'completed','partial','failed'}:break
+        await asyncio.sleep(.02)
+    assert d['status']=='partial';assert d['judge']['status']=='succeeded'
+    rr=await c.post('/api/council/'+sid+'/retry');assert rr.status_code==202
+
+@pytest.mark.asyncio
+async def test_validation_and_history(client):
+    c,_=client;assert (await c.post('/api/council',json={'question':' '})).status_code==422
+    assert (await c.get('/api/council/not-a-uuid')).status_code==422
+    assert (await c.get('/api/history?limit=101')).status_code==422
+    assert (await c.get('/api/health')).status_code==200
