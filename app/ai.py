@@ -102,6 +102,7 @@ class FreeLMClient:
             NoProvidersAvailable,
             ProviderError,
             RateLimited,
+            Transient,
         )
 
         def classify_single(error):
@@ -112,6 +113,12 @@ class FreeLMClient:
                 return "rate_limited"
 
             if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+                return "timeout"
+
+            # FreeLM 0.5.2 marks HTTPX/call timeouts explicitly; status=0
+            # alone also covers non-timeout transport failures.
+            if (isinstance(error, Transient) and error.status == 0
+                    and error.message.startswith("timeout:")):
                 return "timeout"
 
             if isinstance(error, ProviderError):

@@ -4,7 +4,7 @@ import logging
 import time
 
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from .db import CouncilSession, ExpertResponse, JudgeResponse, utcnow, elapsed_ms
 from .ai import AIError
@@ -55,22 +55,61 @@ class Orchestrator:
             await self._settle(sid, None, "internal_error",
                                "Council processing failed", start)
 
-    async def _settle(self, sid, status, code, msg, start):
-        async def save():
-            # Separate bounded persistence allowance, not extra AI time.
-            async with asyncio.timeout(10):
-                await self._finish(sid, status, code, msg, start)
+    persistence_timeout = 10.0
 
-        task = asyncio.create_task(save(), name=f"{sid}-finalize")
+    @staticmethod
+    async def _await_owned(task):
+        """Drain owned work before propagating even repeated caller cancellation."""
         cancelled = False
         while not task.done():
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
                 cancelled = True
-        task.result()  # Persistence errors must remain visible to the task owner.
+        task.result()
         if cancelled:
             raise asyncio.CancelledError
+
+    async def _persist_answer(self, save, name):
+        async def bounded():
+            # No AI work here: only a short, cancellation-safe persistence allowance.
+            async with asyncio.timeout(self.persistence_timeout):
+                await save()
+
+        await self._await_owned(asyncio.create_task(bounded(), name=name))
+
+    finalization_timeout = 10.0
+    finalization_attempts = 4
+    finalization_retry_delay = 0.25
+
+    async def _settle(self, sid, status, code, msg, start):
+        async def save():
+            try:
+                # One allowance for all attempts and backoff, not extra AI time.
+                async with asyncio.timeout(self.finalization_timeout):
+                    for attempt in range(self.finalization_attempts):
+                        try:
+                            async with asyncio.timeout(
+                                self.finalization_timeout / self.finalization_attempts
+                            ):
+                                await self._finish(sid, status, code, msg, start)
+                            return
+                        except (OperationalError, TimeoutError):
+                            # _finish opens a fresh transaction on every attempt.
+                            log.warning(
+                                "finalization write failed session=%s cause=%s attempt=%s",
+                                sid, code, attempt + 1, exc_info=True,
+                            )
+                            if attempt + 1 == self.finalization_attempts:
+                                raise
+                            await asyncio.sleep(self.finalization_retry_delay * 2 ** attempt)
+            except (OperationalError, TimeoutError):
+                log.exception("finalization retries exhausted session=%s cause=%s", sid, code)
+                raise
+
+        # Keep the registered council alive until persistence succeeds or exhausts
+        # its bounds, including when shutdown cancels the owner repeatedly.
+        await self._await_owned(asyncio.create_task(save(), name=f"{sid}-finalize"))
 
     async def _run(self, sid, start):
         deadline = start + self.s.council_budget
@@ -140,27 +179,30 @@ class Orchestrator:
                     truncated = len(text) > self.s.max_answer_chars
                     text = text[:self.s.max_answer_chars]
 
-                    async with self.sessions() as db:
-                        r = (
-                            await db.execute(
-                                select(ExpertResponse).where(
-                                    ExpertResponse.session_id == sid,
-                                    ExpertResponse.expert_slot == slot.name,
+                    async def save_answer():
+                        async with self.sessions() as db:
+                            r = (
+                                await db.execute(
+                                    select(ExpertResponse).where(
+                                        ExpertResponse.session_id == sid,
+                                        ExpertResponse.expert_slot == slot.name,
+                                    )
                                 )
+                            ).scalar_one()
+
+                            r.status = "succeeded"
+                            r.text = text
+                            r.actual_provider = result.provider
+                            r.actual_model = result.model
+                            r.truncated = truncated
+                            r.finished_at = utcnow()
+                            r.duration_ms = int(
+                                (time.monotonic() - t) * 1000
                             )
-                        ).scalar_one()
 
-                        r.status = "succeeded"
-                        r.text = text
-                        r.actual_provider = result.provider
-                        r.actual_model = result.model
-                        r.truncated = truncated
-                        r.finished_at = utcnow()
-                        r.duration_ms = int(
-                            (time.monotonic() - t) * 1000
-                        )
+                            await db.commit()
 
-                        await db.commit()
+                    await self._persist_answer(save_answer, f"{sid}-{slot.name}-save")
 
                 except asyncio.CancelledError:
                     # Parent drains children before reconciling their DB states.
@@ -208,6 +250,15 @@ class Orchestrator:
                 async with asyncio.timeout(
                     self._remaining(deadline)
                 ):
+                    # Surface storage failures before a blocked sibling consumes
+                    # the deadline. FIRST_EXCEPTION ignores child cancellation;
+                    # the finally block cancels and drains siblings on failure.
+                    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+                    for task in tasks:
+                        if task in done and not task.cancelled():
+                            error = task.exception()
+                            if error is not None:
+                                raise error
                     results = await asyncio.gather(*tasks, return_exceptions=True)
                     for slot, result in zip(self.s.experts, results):
                         if isinstance(result, asyncio.CancelledError):
@@ -254,7 +305,7 @@ class Orchestrator:
 
                     await db.commit()
 
-                    await self._finish(
+                    await self._settle(
                         sid,
                         "partial" if good else "failed",
                         "insufficient_experts",
@@ -313,22 +364,25 @@ class Orchestrator:
                 truncated = len(text) > self.s.max_answer_chars
                 text = text[:self.s.max_answer_chars]
 
-                async with self.sessions() as db:
-                    j = await db.get(JudgeResponse, sid)
+                async def save_answer():
+                    async with self.sessions() as db:
+                        j = await db.get(JudgeResponse, sid)
 
-                    j.status = "succeeded"
-                    j.text = text
-                    j.actual_provider = result.provider
-                    j.actual_model = result.model
-                    j.truncated = truncated
-                    j.finished_at = utcnow()
-                    j.duration_ms = int(
-                        (time.monotonic() - jt) * 1000
-                    )
+                        j.status = "succeeded"
+                        j.text = text
+                        j.actual_provider = result.provider
+                        j.actual_model = result.model
+                        j.truncated = truncated
+                        j.finished_at = utcnow()
+                        j.duration_ms = int(
+                            (time.monotonic() - jt) * 1000
+                        )
 
-                    await db.commit()
+                        await db.commit()
 
-                await self._finish(
+                await self._persist_answer(save_answer, f"{sid}-judge-save")
+
+                await self._settle(
                     sid,
                     "completed" if len(good) == 3 else "partial",
                     None,
@@ -363,7 +417,9 @@ class Orchestrator:
                 if not task.done():
                     task.cancel()
             if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+                # Shield the drain itself: repeated parent cancellation must not
+                # let _finish race children still persisting received answers.
+                await self._await_owned(asyncio.gather(*tasks, return_exceptions=True))
 
     @staticmethod
     def _remaining(deadline):
@@ -434,7 +490,7 @@ class Orchestrator:
 
             await db.commit()
 
-        await self._finish(
+        await self._settle(
             sid,
             "partial",
             "judge_unavailable",
@@ -465,5 +521,7 @@ class Orchestrator:
             row.error_code = code
             row.error_message = msg
             row.finished_at = utcnow()
-            row.duration_ms = int((time.monotonic() - start) * 1000)
+            # Recovery has no original monotonic clock; use persisted UTC dates.
+            row.duration_ms = (elapsed_ms(row.started_at, row.finished_at) if start is None
+                               else int((time.monotonic() - start) * 1000))
             await db.commit()

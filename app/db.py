@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timezone
 from uuid import uuid4
 from sqlalchemy import String, Text, DateTime, Integer, Boolean, ForeignKey, Index, event
@@ -72,8 +73,15 @@ class JudgeResponse(Base):
 
 async def init_db(url):
     engine=create_async_engine(url, connect_args={'timeout':5})
-    @event.listens_for(engine.sync_engine, 'connect')
-    def _sqlite(dbapi_conn, _):
-        cur=dbapi_conn.cursor(); cur.execute('PRAGMA foreign_keys=ON'); cur.execute('PRAGMA journal_mode=WAL'); cur.execute('PRAGMA synchronous=NORMAL'); cur.close()
-    async with engine.begin() as conn: await conn.run_sync(Base.metadata.create_all)
-    return engine, async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        @event.listens_for(engine.sync_engine, 'connect')
+        def _sqlite(dbapi_conn, _):
+            cur=dbapi_conn.cursor(); cur.execute('PRAGMA foreign_keys=ON'); cur.execute('PRAGMA journal_mode=WAL'); cur.execute('PRAGMA synchronous=NORMAL'); cur.close()
+        async with engine.begin() as conn: await conn.run_sync(Base.metadata.create_all)
+        return engine, async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    except BaseException:
+        # Ownership transfers to the caller only after successful initialization.
+        try:await engine.dispose()
+        except BaseException:
+            logging.getLogger('startup').exception('startup cleanup failed resource=dispose')
+        raise

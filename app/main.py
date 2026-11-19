@@ -41,20 +41,30 @@ def create_app(settings=None,ai_client=None):
     s=settings or Settings();injected=ai_client
     @asynccontextmanager
     async def lifespan(app):
-        engine,sessions=await init_db(s.database_url);app.state.engine=engine;app.state.sessions=sessions
-        app.state.manager=TaskManager(s.max_active_councils);app.state.ai=injected or FreeLMClient();app.state.ai_sem=asyncio.Semaphore(s.max_ai_calls)
-        async with sessions() as db:
-            rows=list((await db.execute(select(CouncilSession).where(CouncilSession.status.in_(['pending','running'])))).scalars())
-            for row in rows:
-                row.status='interrupted';row.phase='finished';row.error_code='process_interrupted';row.error_message='Process stopped before completion';row.finished_at=utcnow()
-                slots=list((await db.execute(select(ExpertResponse).where(ExpertResponse.session_id==row.id,ExpertResponse.status.in_(['pending','running'])))).scalars())
-                row.duration_ms=elapsed_ms(row.started_at,row.finished_at)
-                for slot in slots:
-                    slot.status='failed' if slot.status=='running' else 'skipped';slot.error_code='process_interrupted';slot.error_message='Process stopped before completion';slot.finished_at=utcnow();slot.duration_ms=elapsed_ms(slot.started_at,slot.finished_at)
-                j=await db.get(JudgeResponse,row.id)
-                if j and j.status in ('pending','running'):
-                    j.status='failed' if j.status=='running' else 'skipped';j.error_code='process_interrupted';j.error_message='Process stopped before completion';j.finished_at=utcnow();j.duration_ms=elapsed_ms(j.started_at,j.finished_at)
-            await db.commit()
+        engine=ai=None
+        try:
+            engine,sessions=await init_db(s.database_url);app.state.engine=engine;app.state.sessions=sessions
+            app.state.manager=TaskManager(s.max_active_councils);ai=injected or FreeLMClient();app.state.ai=ai;app.state.ai_sem=asyncio.Semaphore(s.max_ai_calls)
+            async with sessions() as db:
+                rows=list((await db.execute(select(CouncilSession).where(CouncilSession.status.in_(['pending','running'])))).scalars())
+                for row in rows:
+                    row.status='interrupted';row.phase='finished';row.error_code='process_interrupted';row.error_message='Process stopped before completion';row.finished_at=utcnow()
+                    slots=list((await db.execute(select(ExpertResponse).where(ExpertResponse.session_id==row.id,ExpertResponse.status.in_(['pending','running'])))).scalars())
+                    row.duration_ms=elapsed_ms(row.started_at,row.finished_at)
+                    for slot in slots:
+                        slot.status='failed' if slot.status=='running' else 'skipped';slot.error_code='process_interrupted';slot.error_message='Process stopped before completion';slot.finished_at=utcnow();slot.duration_ms=elapsed_ms(slot.started_at,slot.finished_at)
+                    j=await db.get(JudgeResponse,row.id)
+                    if j and j.status in ('pending','running'):
+                        j.status='failed' if j.status=='running' else 'skipped';j.error_code='process_interrupted';j.error_message='Process stopped before completion';j.finished_at=utcnow();j.duration_ms=elapsed_ms(j.started_at,j.finished_at)
+                await db.commit()
+        except BaseException:
+            # Startup has not reached the shutdown finally; preserve its failure.
+            for resource,method in ((ai,'close'),(engine,'dispose')):
+                if resource is not None:
+                    try:await getattr(resource,method)()
+                    except BaseException:
+                        logging.getLogger('startup').exception('startup cleanup failed resource=%s',method)
+            raise
         app.state.ready=True
         try:yield
         finally:
@@ -65,8 +75,15 @@ def create_app(settings=None,ai_client=None):
                 async with sessions() as db:
                     unfinished=list((await db.scalars(select(CouncilSession.id).where(CouncilSession.status.in_(['pending','running'])))).all())
                 orch=Orchestrator(s,sessions,app.state.ai,app.state.ai_sem)
+                failures=[]
                 for sid in unfinished:
-                    await orch._settle(sid,'interrupted','process_interrupted','Execution stopped',time.monotonic())
+                    try:
+                        await orch._settle(sid,'interrupted','process_interrupted','Execution stopped',None)
+                    except Exception as exc:
+                        logging.getLogger('tasks').exception('shutdown finalization failed session=%s',sid)
+                        failures.append(exc)
+                if failures:
+                    raise ExceptionGroup('Shutdown session finalization failed',failures)
             finally:
                 try:await app.state.ai.close()
                 finally:await engine.dispose()
