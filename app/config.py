@@ -1,8 +1,48 @@
 
 from dataclasses import dataclass
+from datetime import date
+import math
 
-from pydantic import Field, model_validator
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+NonBlank = Annotated[str, StringConstraints(strict=True, min_length=1, pattern=r"\S")]
+
+
+class ModelIdentityEntry(BaseModel):
+    """Explicit route alias evidence; never infer identity from provider names."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    provider: NonBlank
+    model: NonBlank
+    canonical_id: NonBlank
+    source: NonBlank
+
+
+class CapabilityRating(BaseModel):
+    """Operator-supplied evidence, not an automatically verified benchmark."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    canonical_id: NonBlank
+    task_type: NonBlank
+    value: float
+    higher_is_better: bool
+    methodology: NonBlank
+    scale: NonBlank
+    source: NonBlank
+    observed_on: date
+
+    @field_validator("value")
+    @classmethod
+    def finite_value(cls, value):
+        if not math.isfinite(value):
+            raise ValueError("rating must be finite")
+        return value
 
 
 @dataclass(frozen=True)
@@ -18,6 +58,10 @@ class ModelRoute:
 class ModelSlot:
     name: str
     routes: tuple[ModelRoute, ...]
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("slot name must be a nonblank string")
 
     @property
     def provider(self):
@@ -48,6 +92,26 @@ class Settings(BaseSettings):
     cloudflare_account_id: str = ""
     zai_api_key: str = ""
     kilo_api_key: str = ""
+
+    # Future protocol only: the existing experts/judge path remains unchanged.
+    # JSON environment values: MODEL_IDENTITY_CATALOG and CAPABILITY_RATINGS.
+    model_identity_catalog: tuple[ModelIdentityEntry, ...] = ()
+    capability_ratings: tuple[CapabilityRating, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_collective_catalog(self):
+        routes = [(e.provider, e.model) for e in self.model_identity_catalog]
+        if len(routes) != len(set(routes)):
+            raise ValueError("duplicate model identity route")
+        ratings = [(e.canonical_id, e.task_type) for e in self.capability_ratings]
+        if len(ratings) != len(set(ratings)):
+            raise ValueError("duplicate capability rating")
+        return self
+
+    @property
+    def collective_participants(self):
+        """Four logical slots; reuse routes, never enable the new flow here."""
+        return tuple(self.experts) + (ModelSlot("participant_d", self.judge.routes),)
 
     expert_min_success: int = Field(default=2, ge=2, le=3)
     max_active_councils: int = Field(default=2, ge=1)
