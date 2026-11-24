@@ -1,7 +1,8 @@
 import logging
 from datetime import datetime, timezone
 from uuid import uuid4
-from sqlalchemy import String, Text, DateTime, Integer, Boolean, ForeignKey, Index, event
+from sqlalchemy import (String, Text, DateTime, Integer, Boolean, ForeignKey,
+                        Index, CheckConstraint, event)
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -35,6 +36,14 @@ class CouncilSession(Base):
     duration_ms: Mapped[int|None] = mapped_column(Integer, nullable=True)
     min_success: Mapped[int] = mapped_column(Integer)
     retry_of_session_id: Mapped[str|None] = mapped_column(String(36), nullable=True)
+    protocol_version: Mapped[int] = mapped_column(Integer, server_default='1')
+    task_type: Mapped[str] = mapped_column(String(80), server_default='general')
+    # Explicit allowlisted snapshots can be written by the future protocol only.
+    config_snapshot: Mapped[str] = mapped_column(Text, server_default='{}')
+    __table_args__ = (
+        CheckConstraint('protocol_version IN (1,2)'),
+        CheckConstraint('length(trim(task_type))>0'),
+    )
 
 class ExpertResponse(Base):
     __tablename__='expert_responses'
@@ -53,7 +62,15 @@ class ExpertResponse(Base):
     finished_at: Mapped[datetime|None] = mapped_column(DateTime(timezone=True), nullable=True)
     duration_ms: Mapped[int|None] = mapped_column(Integer, nullable=True)
     truncated: Mapped[bool] = mapped_column(Boolean, default=False)
-    __table_args__=(Index('ux_expert_session_slot','session_id','expert_slot', unique=True),)
+    canonical_model_id: Mapped[str|None] = mapped_column(String(200), nullable=True)
+    identity_source: Mapped[str|None] = mapped_column(String(300), nullable=True)
+    identity_confirmed: Mapped[bool] = mapped_column(Boolean, server_default='0')
+    __table_args__=(
+        Index('ux_expert_session_slot','session_id','expert_slot', unique=True),
+        CheckConstraint("identity_confirmed IN (0,1) AND (identity_confirmed=0 OR "
+                        "(canonical_model_id IS NOT NULL AND length(trim(canonical_model_id))>0 "
+                        "AND identity_source IS NOT NULL AND length(trim(identity_source))>0))"),
+    )
 
 class JudgeResponse(Base):
     __tablename__='judge_responses'
@@ -76,8 +93,11 @@ async def init_db(url):
     try:
         @event.listens_for(engine.sync_engine, 'connect')
         def _sqlite(dbapi_conn, _):
-            cur=dbapi_conn.cursor(); cur.execute('PRAGMA foreign_keys=ON'); cur.execute('PRAGMA journal_mode=WAL'); cur.execute('PRAGMA synchronous=NORMAL'); cur.close()
-        async with engine.begin() as conn: await conn.run_sync(Base.metadata.create_all)
+            cur=dbapi_conn.cursor(); cur.execute('PRAGMA foreign_keys=ON'); cur.execute('PRAGMA synchronous=NORMAL'); cur.close()
+        from .migrations import migrate
+        async with engine.connect() as conn:
+            await migrate(conn)
+            await conn.exec_driver_sql('PRAGMA journal_mode=WAL')
         return engine, async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     except BaseException:
         # Ownership transfers to the caller only after successful initialization.
