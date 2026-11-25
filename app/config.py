@@ -24,6 +24,24 @@ class ModelIdentityEntry(BaseModel):
     source: NonBlank
 
 
+class ModelCapabilities(BaseModel):
+    """Operator-supplied, evidenced limits; no inferred model defaults."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    canonical_model_id: NonBlank
+    context_window: Annotated[int, Field(gt=0)] | None = None
+    max_output_tokens: Annotated[int, Field(gt=0)] | None = None
+    source: NonBlank
+    tokenizer: NonBlank | None = None
+
+    @model_validator(mode="after")
+    def validate_limits(self):
+        if (self.context_window is not None and self.max_output_tokens is not None
+                and self.max_output_tokens > self.context_window):
+            raise ValueError("output limit exceeds context window")
+        return self
+
+
 class CapabilityRating(BaseModel):
     """Operator-supplied evidence, not an automatically verified benchmark."""
 
@@ -97,6 +115,7 @@ class Settings(BaseSettings):
     # JSON environment values: MODEL_IDENTITY_CATALOG and CAPABILITY_RATINGS.
     model_identity_catalog: tuple[ModelIdentityEntry, ...] = ()
     capability_ratings: tuple[CapabilityRating, ...] = ()
+    model_capabilities: tuple[ModelCapabilities, ...] = ()
 
     @model_validator(mode="after")
     def validate_collective_catalog(self):
@@ -106,6 +125,9 @@ class Settings(BaseSettings):
         ratings = [(e.canonical_id, e.task_type) for e in self.capability_ratings]
         if len(ratings) != len(set(ratings)):
             raise ValueError("duplicate capability rating")
+        capabilities = [e.canonical_model_id for e in self.model_capabilities]
+        if len(capabilities) != len(set(capabilities)):
+            raise ValueError("duplicate model capabilities")
         return self
 
     @property

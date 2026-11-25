@@ -11,6 +11,58 @@ class AIResult:
     text: str
     provider: str | None
     model: str | None
+    # provider/model above retain the legacy display fallback, not identity evidence.
+    requested_provider: str | None = None
+    requested_model: str | None = None
+    actual_provider: str | None = None
+    actual_model: str | None = None
+    identity_source: str = "unknown"
+    canonical_model_id: str | None = None
+    identity_confirmed: bool = False
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    usage_source: str = "unavailable"
+
+
+def response_metadata(response, route, catalog):
+    """FreeLM 0.5.2: raw preserves missing/invalid usage; Usage does not."""
+    from .reviews import resolve_identity
+
+    def nonblank(value):
+        return value if isinstance(value, str) and value.strip() else None
+
+    provider = nonblank(getattr(response, "provider", None))
+    raw = getattr(response, "raw", None)
+    raw = raw if isinstance(raw, dict) else {}
+    # Read the provider's JSON, never the requested route or an alias guess.
+    model = nonblank(raw.get("model"))
+    identity = resolve_identity(provider, model, catalog)
+    metadata = dict(
+        requested_provider=route.provider, requested_model=route.model,
+        actual_provider=provider, actual_model=model,
+        canonical_model_id=identity.canonical_id,
+        identity_confirmed=identity.confirmed,
+        identity_source=(identity.source if identity.confirmed else
+                         "provider_response" if model else "unknown"),
+        usage_source="unavailable",
+    )
+    usage = raw.get("usage")
+    if usage is not None:
+        names = ("prompt_tokens", "completion_tokens", "total_tokens")
+        if (isinstance(usage, dict) and any(k in usage for k in names)
+                and all(type(usage[k]) is int and usage[k] >= 0
+                        for k in names if k in usage)
+                and not ("total_tokens" in usage and any(
+                    usage["total_tokens"] < usage[k]
+                    for k in ("prompt_tokens", "completion_tokens") if k in usage))
+                and not (all(k in usage for k in names)
+                         and usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"])):
+            metadata.update({k: usage.get(k) for k in names})
+            metadata["usage_source"] = "provider_response"
+        else:
+            metadata["usage_source"] = "invalid"
+    return metadata
 
 
 class AIError(Exception):
@@ -185,6 +237,7 @@ class FreeLMClient:
             text=answer,
             provider=getattr(response, "provider", None) or route.provider,
             model=getattr(response, "model", None) or route.model,
+            **response_metadata(response, route, settings.model_identity_catalog),
         )
 
     async def generate(
