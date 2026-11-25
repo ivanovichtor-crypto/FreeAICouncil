@@ -14,44 +14,14 @@ from app.main import create_app
 from app.orchestrator import Orchestrator
 
 
-class ControlledAI:
-    def __init__(self):
-        self.calls = []
-        self.active = 0
-        self.entered = asyncio.Event()
-        self.judge_entered = asyncio.Event()
-        self.release = asyncio.Event()
-        self.mode = "experts"
-
-    async def generate(self, routes, settings, system, prompt, max_tokens):
-        name = routes[0].provider
-        self.calls.append((name, max_tokens))
-        self.active += 1
-        try:
-            if max_tokens == 1024:
-                self.judge_entered.set()
-                if self.mode == "judge_error":
-                    raise RuntimeError("judge bug")
-                if self.mode == "judge":
-                    await self.release.wait()
-            elif name != "groq" and self.mode == "experts":
-                self.entered.set()
-                await self.release.wait()
-            elif name == "groq" and self.mode == "self_cancel":
-                raise asyncio.CancelledError
-            elif self.mode == "all_fail":
-                raise AIError("provider_unavailable", "test failure")
-            return AIResult("saved-" + name, name, routes[0].model)
-        finally:
-            self.active -= 1
-
-    async def close(self):
-        pass
+from collective_fakes import CollectiveFake as ControlledAI, configured
+from app.collective_db import CollectiveResult, ReviewBatch, PeerReview
+from app.collective_store import initialize
 
 
 @pytest_asyncio.fixture
 async def council(tmp_path):
-    s = Settings(_env_file=None,
+    s = configured(
                  database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
                  groq_api_key="test", openrouter_api_key="test",
                  cloudflare_api_token="test", cloudflare_account_id="test",
@@ -59,16 +29,13 @@ async def council(tmp_path):
     engine, sessions = await init_db(s.database_url)
     sid = str(uuid4())
     async with sessions() as db:
-        db.add(CouncilSession(id=sid, question="Q", min_success=2))
-        for slot in s.experts:
-            db.add(ExpertResponse(session_id=sid, expert_slot=slot.name,
-                                 requested_provider=slot.provider,
-                                 requested_model=slot.model))
-        db.add(JudgeResponse(session_id=sid, requested_provider=s.judge.provider,
-                             requested_model=s.judge.model, status="pending"))
+        db.add(CouncilSession(id=sid, question="Q", min_success=2, protocol_version=2))
+        await db.flush()
+        await initialize(db,sid,s)
         await db.commit()
     ai = ControlledAI()
-    orch = Orchestrator(s, sessions, ai, asyncio.Semaphore(3))
+    ai.mode = 'experts'
+    orch = Orchestrator(s, sessions, ai, asyncio.Semaphore(4))
     yield orch, sid
     await engine.dispose()
 
@@ -78,8 +45,8 @@ async def snapshot(orch, sid):
         row = await db.get(CouncilSession, sid)
         experts = list((await db.execute(select(ExpertResponse).where(
             ExpertResponse.session_id == sid))).scalars())
-        judge = await db.get(JudgeResponse, sid)
-        return row, experts, judge
+        result = await db.get(CollectiveResult, sid)
+        return row, experts, result
 
 
 async def saved_expert(orch, sid):
@@ -88,12 +55,16 @@ async def saved_expert(orch, sid):
             _, experts, _ = await snapshot(orch, sid)
             if any(e.status == "succeeded" for e in experts):
                 return
+            if all(e.status not in {'pending','running'} for e in experts):
+                raise AssertionError([(e.expert_slot,e.error_code,e.error_message) for e in experts])
             await asyncio.sleep(0.005)
 
 
 def assert_terminal(orch, row, experts, judge):
     assert row.status in {"completed", "partial", "failed", "interrupted"}
-    assert all(e.status in {"succeeded", "failed", "skipped"} for e in [*experts, judge])
+    assert all(e.status in {'succeeded','failed','skipped'} for e in experts)
+    assert judge.status == row.status
+    assert judge.synthesis_status in {'succeeded','failed','skipped'}
     assert orch.ai.active == 0
     assert row.duration_ms >= 0
     assert not [t for t in asyncio.all_tasks()
@@ -143,8 +114,8 @@ async def test_outcomes_and_child_cancellation(council, mode, expected):
 @pytest.mark.parametrize("phase", ["experts", "judge", "semaphore"])
 async def test_stage_timeouts(council, phase):
     orch, sid = council
-    orch.s.expert_budget = 0.1
-    orch.s.judge_budget = 0.1
+    orch.s.expert_budget = 0.5
+    orch.s.judge_budget = 0.5
     orch.ai.mode = "judge" if phase == "judge" else "experts"
     if phase == "semaphore":
         orch.sem = asyncio.Semaphore(0)
@@ -171,12 +142,12 @@ async def test_council_deadline_preserves_saved_answer(council):
     assert row.status == "partial"
     assert row.error_code == "deadline_exceeded"
     assert any(e.status == "succeeded" and e.text for e in experts)
-    assert not any(tokens == 1024 for _, tokens in orch.ai.calls)
+    assert not any(call[3] != 'generation' for call in orch.ai.calls)
     assert_terminal(orch, row, experts, judge)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("target", ["groq_expert", "judge"])
+@pytest.mark.parametrize("target", ["groq_expert", "participant_d"])
 async def test_route_lookup_exception(council, monkeypatch, target):
     orch, sid = council
     orch.ai.mode = "success"
@@ -191,7 +162,7 @@ async def test_route_lookup_exception(council, monkeypatch, target):
     await orch.run(sid)
     row, experts, judge = await snapshot(orch, sid)
     assert row.status == "partial"
-    failed = judge if target == "judge" else next(e for e in experts if e.expert_slot == target)
+    failed = next(e for e in experts if e.expert_slot == target)
     assert failed.error_code == "internal_error"
     assert_terminal(orch, row, experts, judge)
 
@@ -200,15 +171,16 @@ async def test_route_lookup_exception(council, monkeypatch, target):
 async def test_pending_and_naive_running_children_settled(council):
     orch, sid = council
     async with orch.sessions() as db:
-        judge = await db.get(JudgeResponse, sid)
-        judge.status = "running"
+        judge = await db.get(CollectiveResult, sid)
+        judge.synthesis_status = 'running'
         judge.started_at = datetime.now(timezone.utc) - timedelta(seconds=1)
         await db.commit()
     await orch._settle(sid, "interrupted", "process_interrupted", "Stopped", 0)
     row, experts, judge = await snapshot(orch, sid)
     assert all(e.status == "skipped" for e in experts)
-    assert judge.status == "failed"
-    assert judge.duration_ms >= 1000
+    assert judge.status == 'interrupted'
+    assert judge.synthesis_status == 'failed'
+    assert elapsed_ms(judge.started_at,judge.completed_at) >= 1000
     assert_terminal(orch, row, experts, judge)
 
 
@@ -229,8 +201,8 @@ async def test_restart_recovers_children_preserves_terminal(council):
         ex = (await db.execute(select(ExpertResponse).where(ExpertResponse.session_id == sid))).scalars().first()
         ex.status = "succeeded"
         ex.text = "persisted answer"
-        judge = await db.get(JudgeResponse, sid)
-        judge.status = "running"
+        judge = await db.get(CollectiveResult, sid)
+        judge.synthesis_status = 'running'
         judge.started_at = utcnow()
         await db.commit()
     app = create_app(orch.s, orch.ai)

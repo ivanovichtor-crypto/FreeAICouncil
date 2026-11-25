@@ -4,7 +4,8 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai import AIResult
-from app.db import JudgeResponse
+from app.collective_db import CollectiveResult as JudgeResponse
+from app.peer_review import SYNTHESIS_SYSTEM
 from test_reliability import council, snapshot, assert_terminal
 
 
@@ -15,7 +16,9 @@ from test_reliability import council, snapshot, assert_terminal
 async def test_received_answer_survives_cancellation(council, monkeypatch, phase, stop, boundary):
     orch, sid = council
     orch.ai.mode = "experts" if phase == "expert" else "success"
-    orch.s.council_budget = 0.5 if stop == "deadline" else 5
+    # Allow the real four-generation/review SQLite setup to reach the target.
+    # The barrier still holds the received answer past the real council deadline.
+    orch.s.council_budget = 3 if stop == 'deadline' else 5
     received = False
     blocked = False
     entered, release = asyncio.Event(), asyncio.Event()
@@ -29,10 +32,12 @@ async def test_received_answer_survives_cancellation(council, monkeypatch, phase
     async def generate(routes, settings, system, prompt, max_tokens):
         nonlocal received
         result = await original_generate(routes, settings, system, prompt, max_tokens)
-        target = max_tokens == 1024 if phase == "judge" else routes[0].provider == "groq"
+        target = system == SYNTHESIS_SYSTEM if phase == 'judge' else (max_tokens == 512 and routes[0].provider == 'groq')
         if target:
             received = True
-            return AIResult("  received answer  ", "actual-provider", "actual-model")
+            result.text = '  received answer  '
+            result.actual_provider, result.actual_model = 'actual-provider', 'actual-model'
+            return result
         return result
 
     async def barrier():
@@ -54,7 +59,7 @@ async def test_received_answer_survives_cancellation(council, monkeypatch, phase
 
     async def commit(db):
         if boundary == "commit" and any(
-            getattr(row, "text", None) == "received answer" for row in db.dirty
+            (getattr(row, 'text', None) or getattr(row, 'final_text', None)) == 'received answer' for row in db.dirty
         ):
             await barrier()
         return await original_commit(db)
@@ -74,7 +79,7 @@ async def test_received_answer_survives_cancellation(council, monkeypatch, phase
         async with asyncio.timeout(2):
             await entered.wait()
         if stop == "deadline":
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(3.1)
         else:
             task.cancel()
             await asyncio.sleep(0.02)
@@ -95,12 +100,12 @@ async def test_received_answer_survives_cancellation(council, monkeypatch, phase
 
     row, experts, judge = await snapshot(orch, sid)
     answer = judge if phase == "judge" else next(e for e in experts if e.expert_slot == "groq_expert")
-    assert answer.text == "received answer"
-    assert answer.actual_provider == "actual-provider"
-    assert answer.actual_model == "actual-model"
-    assert answer.status == "succeeded"
-    assert answer.finished_at is not None
-    assert answer.duration_ms >= 0
+    assert (answer.final_text if phase=='judge' else answer.text) == 'received answer'
+    assert answer.actual_provider == 'actual-provider'
+    assert answer.actual_model == 'actual-model'
+    assert (answer.synthesis_status if phase=='judge' else answer.status) == 'succeeded'
+    assert (answer.completed_at if phase=='judge' else answer.finished_at) is not None
+    if phase=='expert':assert answer.duration_ms >= 0
     assert not finish_raced
     assert row.status == ("partial" if stop == "deadline" else "interrupted")
     if stop == "deadline":
@@ -113,20 +118,23 @@ async def test_received_answer_survives_cancellation(council, monkeypatch, phase
 async def test_answer_persistence_timeout_is_drained(council, monkeypatch, phase):
     orch, sid = council
     orch.ai.mode = "success"
-    orch.persistence_timeout = 0.05
+    # Time out only the targeted write, not preceding real SQLite transactions.
+    orch.persistence_timeout = 2
     original_commit = AsyncSession.commit
     entered, stopped = asyncio.Event(), asyncio.Event()
     original_finish = orch._finish
 
     async def commit(db):
         target = next((row for row in db.dirty
-                       if getattr(row, "status", None) == "succeeded"
-                       and (isinstance(row, JudgeResponse) if phase == "judge"
-                            else getattr(row, "expert_slot", None) == "groq_expert")), None)
+                       if (getattr(row, 'synthesis_status', None) == 'succeeded' if phase=='judge'
+                           else getattr(row, 'status', None) == 'succeeded')
+                       and (isinstance(row, JudgeResponse) if phase == 'judge'
+                            else getattr(row, 'expert_slot', None) == 'groq_expert')), None)
         if target is not None:
             entered.set()
             try:
-                await asyncio.Event().wait()
+                async with asyncio.timeout(0.05):
+                    await asyncio.Event().wait()
             finally:
                 stopped.set()
         await original_commit(db)
@@ -141,6 +149,6 @@ async def test_answer_persistence_timeout_is_drained(council, monkeypatch, phase
     assert entered.is_set() and stopped.is_set()
     row, experts, judge = await snapshot(orch, sid)
     answer = judge if phase == "judge" else next(e for e in experts if e.expert_slot == "groq_expert")
-    assert answer.status == "failed"
-    assert answer.text is None
+    assert (answer.synthesis_status if phase=='judge' else answer.status) == 'failed'
+    assert (answer.final_text if phase=='judge' else answer.text) is None
     assert_terminal(orch, row, experts, judge)

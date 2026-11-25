@@ -52,7 +52,7 @@ async def test_finalization_recovers_after_database_returns(council, monkeypatch
             elif cause == "internal":
                 def broken(*args):
                     raise RuntimeError("original processing failure")
-                monkeypatch.setattr(orch, "_judge_input", broken)
+                monkeypatch.setattr(orch, "_synthesis_input", broken)
                 orch.ai.release.set()
             elif cause in {"success", "all_fail", "judge_error"}:
                 orch.ai.mode = cause
@@ -81,10 +81,10 @@ async def test_finalization_recovers_after_database_returns(council, monkeypatch
     assert row.status == {"cancel": "interrupted", "success": "completed"}.get(cause, "partial")
     assert row.error_code == {"cancel": "process_interrupted", "deadline": "deadline_exceeded",
                               "internal": "internal_error", "success": None,
-                              "all_fail": "insufficient_experts", "judge_error": "internal_error"}[cause]
+                              "all_fail": "insufficient_coverage", "judge_error": "internal_error"}[cause]
     assert row.error_message == {"cancel": "Execution stopped", "deadline": "Council time budget exceeded",
                                  "internal": "Council processing failed", "success": None,
-                                 "all_fail": "Not enough successful expert answers",
+                                 "all_fail": "No independently established winner",
                                  "judge_error": "Council processing failed"}[cause]
     assert any(e.status == "succeeded" and e.text == "saved-groq" and e.actual_provider == "groq"
                and e.actual_model for e in experts)

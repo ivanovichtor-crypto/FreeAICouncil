@@ -19,58 +19,12 @@ from freelm.errors import (
 )
 
 
-class FakeAI:
-    def __init__(self, outcomes=None):
-        self.outcomes = outcomes or {}
-        self.calls = []
-
-    async def generate(
-        self,
-        routes,
-        settings,
-        system,
-        prompt,
-        max_tokens,
-    ):
-        last_error = None
-
-        for route in routes:
-            self.calls.append(
-                (route.provider, route.model, prompt)
-            )
-
-            value = self.outcomes.get(
-                route.provider,
-                "answer-" + route.provider,
-            )
-
-            if isinstance(value, Exception):
-                last_error = value
-                continue
-
-            await asyncio.sleep(0)
-
-            return AIResult(
-                value,
-                route.provider,
-                route.model,
-            )
-
-        if last_error:
-            raise last_error
-
-        raise AIError(
-            "provider_unavailable",
-            "No provider succeeded",
-        )
-
-    async def close(self):
-        pass
+from collective_fakes import CollectiveFake as FakeAI, configured
 
 
 @pytest_asyncio.fixture
 async def client(tmp_path):
-    settings = Settings(
+    settings = configured(
         database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
         groq_api_key="g",
         openrouter_api_key="o",
@@ -126,8 +80,10 @@ async def test_completed(client):
     data = await wait_for_result(c, sid)
 
     assert data["status"] == "completed"
-    assert data["judge"]["status"] == "succeeded"
-    assert len(fake.calls) == 4
+    assert data['judge'] is None
+    assert data['collective_result']['synthesis_status'] == 'succeeded'
+    assert len(data['peer_reviews']) == 12
+    assert len(fake.calls) == 9
 
 
 @pytest.mark.asyncio
@@ -148,7 +104,9 @@ async def test_provider_fallback(client):
     sid = response.json()["session_id"]
     data = await wait_for_result(c, sid)
 
-    assert data["status"] == "completed"
+    # Fallback can correlate model identities; never label that completed.
+    assert data['status'] == 'partial'
+    assert any(e['actual_provider']=='openrouter' for e in data['experts'])
 
     attempted = [
         call[0] for call in fake.calls

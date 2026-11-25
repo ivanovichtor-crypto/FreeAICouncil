@@ -81,8 +81,12 @@ async def test_registration_failure_settles_committed_session(tmp_path, monkeypa
             row = (await db.scalars(select(CouncilSession))).one()
             assert row.status == ("interrupted" if reject == "cancel" else "failed")
             experts = list((await db.scalars(select(ExpertResponse))).all())
-            judge = await db.get(JudgeResponse, row.id)
-            assert all(x.status == "skipped" for x in [*experts, judge])
+            from app.collective_db import CollectiveResult, PeerReview
+            result = await db.get(CollectiveResult,row.id)
+            assert all(x.status == 'skipped' for x in experts)
+            assert result.synthesis_status == 'skipped'
+            assert all(x.status=='skipped' for x in (await db.scalars(select(PeerReview))).all())
+            assert await db.get(JudgeResponse,row.id) is None
         assert app.state.manager.reserved == 0
         assert not app.state.manager.tasks
 
@@ -208,5 +212,5 @@ async def test_expired_budget_does_not_start_ai(council):
     row, experts, judge = await snapshot(orch, sid)
     assert row.status == "failed"
     assert not orch.ai.calls
-    assert judge.finished_at is not None
+    assert judge.completed_at is not None
     assert_terminal(orch, row, experts, judge)

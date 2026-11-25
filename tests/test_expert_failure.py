@@ -47,7 +47,7 @@ async def test_database_error_not_hidden_by_council_deadline(council, monkeypatc
     assert blocked_tasks
     assert set(stopped_tasks) == set(blocked_tasks)
     assert all(task.done() for task in blocked_tasks)
-    assert all(child.error_code == "internal_error" for child in [*experts, judge])
+    assert all(child.error_code == 'internal_error' for child in [*experts, judge])
     assert_terminal(orch, row, experts, judge)
 
 
@@ -89,9 +89,9 @@ async def test_self_cancel_does_not_cancel_blocked_siblings(council, monkeypatch
 
     row, experts, judge = await snapshot(orch, sid)
     assert row.status == "partial"
-    assert row.error_code is None
+    assert row.error_code == 'insufficient_coverage'
     failed = next(e for e in experts if e.expert_slot == "groq_expert")
     assert failed.error_code == "cancelled"
-    assert sum(e.status == "succeeded" for e in experts) == 2
-    assert judge.status == "succeeded"
+    assert sum(e.status == 'succeeded' for e in experts) == 3
+    assert judge.synthesis_status == 'skipped'  # Equal remaining scores cannot invent a winner.
     assert_terminal(orch, row, experts, judge)

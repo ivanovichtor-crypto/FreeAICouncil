@@ -56,6 +56,24 @@ def create_app(settings=None,ai_client=None):
                     j=await db.get(JudgeResponse,row.id)
                     if j and j.status in ('pending','running'):
                         j.status='failed' if j.status=='running' else 'skipped';j.error_code='process_interrupted';j.error_message='Process stopped before completion';j.finished_at=utcnow();j.duration_ms=elapsed_ms(j.started_at,j.finished_at)
+                # Recover parent and collective children in one transaction.
+                from .collective_db import ReviewBatch, PeerReview, CollectiveResult
+                for row in rows:
+                    if row.protocol_version != 2:
+                        continue
+                    from .collective_reconcile import reconcile
+                    await reconcile(db,row.id,settings)
+                    for model in (ReviewBatch, PeerReview):
+                        for child in (await db.scalars(select(model).where(model.session_id==row.id))).all():
+                            if child.status in ('pending','running'):
+                                child.status='failed' if child.status=='running' else 'skipped'
+                                if model is ReviewBatch:
+                                    child.error_code='process_interrupted';child.completed_at=utcnow()
+                                else:child.rationale='process_interrupted'
+                    result=await db.get(CollectiveResult,row.id)
+                    if result:
+                        result.status='interrupted';result.completed_at=utcnow()
+                        if result.synthesis_status in ('pending','running'):result.synthesis_status='skipped'
                 await db.commit()
         except BaseException:
             # Startup has not reached the shutdown finally; preserve its failure.
@@ -116,9 +134,12 @@ def create_app(settings=None,ai_client=None):
         sid=str(uuid.uuid4())
         try:
             async with app.state.sessions() as db:
-                db.add(CouncilSession(id=sid,question=question,status='pending',phase='accepted',min_success=s.expert_min_success,retry_of_session_id=retry))
-                for slot in s.experts:db.add(ExpertResponse(session_id=sid,expert_slot=slot.name,requested_provider=slot.provider,requested_model=slot.model,status='pending'))
-                db.add(JudgeResponse(session_id=sid,requested_provider=s.judge.provider,requested_model=s.judge.model,status='pending'));await db.commit()
+                import json
+                from .collective_store import initialize
+                db.add(CouncilSession(id=sid,question=question,status='pending',phase='accepted',min_success=2,retry_of_session_id=retry,protocol_version=2,config_snapshot=json.dumps({'slots':[slot.name for slot in s.collective_participants], 'token_budget':s.token_budget})))
+                await db.flush()
+                await initialize(db,sid,s)
+                await db.commit()
             mgr.register(sid,Orchestrator(s,app.state.sessions,app.state.ai,app.state.ai_sem).run(sid));return sid
         except HTTPException:raise
         except asyncio.CancelledError:
@@ -139,10 +160,16 @@ def create_app(settings=None,ai_client=None):
             row=await db.get(CouncilSession,sid)
             if not row:raise HTTPException(404,detail={'code':'not_found','message':'Council not found'})
             ex=list((await db.execute(select(ExpertResponse).where(ExpertResponse.session_id==sid).order_by(ExpertResponse.expert_slot))).scalars());j=await db.get(JudgeResponse,sid);warnings=[]
-            if len([e for e in ex if e.status=='succeeded'])<3:warnings.append('Экспертный состав неполный или ещё выполняется')
+            if len([e for e in ex if e.status=='succeeded'])<(4 if row.protocol_version==2 else 3):warnings.append('Экспертный состав неполный или ещё выполняется')
             models=[(e.actual_provider,e.actual_model) for e in ex if e.status=='succeeded' and e.actual_provider and e.actual_model]
             if len(set(models))<len(models):warnings.append('Несколько слотов сообщили одинаковые фактические provider/model')
-            return CouncilOut(session_id=row.id,question=row.question,status=row.status,phase=row.phase,created_at=row.created_at,updated_at=row.updated_at,started_at=row.started_at,finished_at=row.finished_at,duration_ms=row.duration_ms,min_success=row.min_success,retry_of_session_id=row.retry_of_session_id,error_code=row.error_code,error_message=row.error_message,experts=[SlotOut(expert_slot=e.expert_slot,requested_provider=e.requested_provider,requested_model=e.requested_model,actual_provider=e.actual_provider,actual_model=e.actual_model,status=e.status,text=e.text,error_code=e.error_code,error_message=e.error_message,duration_ms=e.duration_ms,truncated=e.truncated) for e in ex],judge=JudgeOut(status=j.status,requested_provider=j.requested_provider,requested_model=j.requested_model,actual_provider=j.actual_provider,actual_model=j.actual_model,text=j.text,error_code=j.error_code,error_message=j.error_message,duration_ms=j.duration_ms,truncated=j.truncated) if j else None,warnings=warnings)
+            from .collective_db import ReviewBatch, PeerReview, CollectiveResult
+            def fields(obj):
+                return {column.name:getattr(obj,column.name) for column in obj.__table__.columns} if obj else None
+            batches=list((await db.scalars(select(ReviewBatch).where(ReviewBatch.session_id==sid))).all())
+            reviews=list((await db.scalars(select(PeerReview).where(PeerReview.session_id==sid))).all())
+            collective=await db.get(CollectiveResult,sid)
+            return CouncilOut(config_snapshot=__import__('json').loads(row.config_snapshot),protocol_version=row.protocol_version,review_batches=[fields(x) for x in batches],peer_reviews=[fields(x) for x in reviews],collective_result=fields(collective),session_id=row.id,question=row.question,status=row.status,phase=row.phase,created_at=row.created_at,updated_at=row.updated_at,started_at=row.started_at,finished_at=row.finished_at,duration_ms=row.duration_ms,min_success=row.min_success,retry_of_session_id=row.retry_of_session_id,error_code=row.error_code,error_message=row.error_message,experts=[SlotOut(canonical_model_id=e.canonical_model_id,identity_source=e.identity_source,identity_confirmed=e.identity_confirmed,expert_slot=e.expert_slot,requested_provider=e.requested_provider,requested_model=e.requested_model,actual_provider=e.actual_provider,actual_model=e.actual_model,status=e.status,text=e.text,error_code=e.error_code,error_message=e.error_message,duration_ms=e.duration_ms,truncated=e.truncated) for e in ex],judge=JudgeOut(status=j.status,requested_provider=j.requested_provider,requested_model=j.requested_model,actual_provider=j.actual_provider,actual_model=j.actual_model,text=j.text,error_code=j.error_code,error_message=j.error_message,duration_ms=j.duration_ms,truncated=j.truncated) if j else None,warnings=warnings)
     @app.get('/api/council/{session_id}',response_model=CouncilOut)
     async def get_council(session_id:str):return await detail(session_id)
     @app.post('/api/council/{session_id}/retry',status_code=202,response_model=Accepted)

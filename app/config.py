@@ -33,6 +33,8 @@ class ModelCapabilities(BaseModel):
     max_output_tokens: Annotated[int, Field(gt=0)] | None = None
     source: NonBlank
     tokenizer: NonBlank | None = None
+    estimation_source: NonBlank | None = None
+    framing_tokens: Annotated[int, Field(ge=0)] = 0
 
     @model_validator(mode="after")
     def validate_limits(self):
@@ -111,7 +113,7 @@ class Settings(BaseSettings):
     zai_api_key: str = ""
     kilo_api_key: str = ""
 
-    # Future protocol only: the existing experts/judge path remains unchanged.
+    # Evidence catalogs for collective execution; no invented model limits.
     # JSON environment values: MODEL_IDENTITY_CATALOG and CAPABILITY_RATINGS.
     model_identity_catalog: tuple[ModelIdentityEntry, ...] = ()
     capability_ratings: tuple[CapabilityRating, ...] = ()
@@ -132,7 +134,7 @@ class Settings(BaseSettings):
 
     @property
     def collective_participants(self):
-        """Four logical slots; reuse routes, never enable the new flow here."""
+        """Four equal logical slots; former judge routes belong to participant D."""
         return tuple(self.experts) + (ModelSlot("participant_d", self.judge.routes),)
 
     expert_min_success: int = Field(default=2, ge=2, le=3)
@@ -144,6 +146,16 @@ class Settings(BaseSettings):
     council_budget: float = 180.0
     shutdown_grace: float = 10.0
 
+    token_budget: int = Field(default=200000, gt=0)
+    generation_token_budget: int = Field(default=60000, ge=0)
+    review_token_budget: int = Field(default=100000, ge=0)
+    synthesis_token_budget: int = Field(default=80000, ge=0)
+    synthesis_token_reserve: int = Field(default=40000, ge=0)
+    token_safety_margin: int = Field(default=128, ge=0)
+    generation_output_tokens: int = Field(default=512, gt=0)
+    review_output_tokens: int = Field(default=2048, gt=0)
+    synthesis_output_tokens: int = Field(default=4096, gt=0)
+
     max_answer_chars: int = 20000
     max_judge_context_chars: int = 60000
 
@@ -151,6 +163,8 @@ class Settings(BaseSettings):
     def validate_db(self):
         if not self.database_url.startswith("sqlite+aiosqlite:///"):
             raise ValueError("DATABASE_URL must use sqlite+aiosqlite")
+        if self.synthesis_token_reserve > min(self.token_budget,self.synthesis_token_budget):
+            raise ValueError('synthesis token reserve exceeds budget')
         return self
 
     @property
@@ -241,17 +255,7 @@ class Settings(BaseSettings):
         return getattr(self, route.key_name, "") if route.key_name else ""
 
     def readiness(self):
-        available_experts = sum(
-            bool(self.available_routes(slot))
-            for slot in self.experts
-        )
-
-        judge_available = bool(self.available_routes(self.judge))
-
-        if available_experts < self.expert_min_success:
+        if sum(bool(self.available_routes(slot)) for slot in self.collective_participants) < 3:
             return False, "insufficient_provider_keys"
-
-        if not judge_available:
-            return False, "judge_provider_unavailable"
 
         return True, None

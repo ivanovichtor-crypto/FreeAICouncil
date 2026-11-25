@@ -1,4 +1,4 @@
-"""Isolated, single-process token accounting. Not connected to the live council.
+"""Single-process, per-council token accounting.
 
 One reservation per attempted route, including fallbacks. Mark sent immediately
 before API dispatch. Unknown usage after dispatch is charged at the full reserve.
