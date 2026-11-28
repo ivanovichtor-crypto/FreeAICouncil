@@ -126,7 +126,23 @@ class Orchestrator:
         def identity(result):
             return ModelIdentity(result.canonical_model_id, result.identity_source) if result.identity_confirmed else ModelIdentity()
 
+        local_cancellation = False
+        saved_batches = set()
+
+        async def isolated_dispatch(operation, name):
+            """Run one dispatch as an owned child, observing self-cancellation as data."""
+            task = asyncio.create_task(operation(), name=name)
+            try:
+                result = (await asyncio.gather(task, return_exceptions=True))[0]
+            except asyncio.CancelledError:
+                if not task.done():
+                    task.cancel()
+                await self._await_owned(asyncio.gather(task, return_exceptions=True))
+                raise
+            return result
+
         async def parallel(stage, operation):
+            nonlocal local_cancellation
             tasks = [asyncio.create_task(operation(slot), name=f'{sid}-{slot.name}') for slot in slots]
             try:
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
@@ -136,9 +152,10 @@ class Orchestrator:
                 results = await asyncio.gather(*tasks, return_exceptions=True)
                 for slot, result in zip(slots, results):
                     if isinstance(result, asyncio.CancelledError):
+                        local_cancellation = True
                         if stage == 'generation':
                             await self._expert_fail(sid, slot, 'cancelled', 'Participant task was cancelled', start)
-                        else:
+                        elif slot.name not in saved_batches:
                             await update(self.sessions, ReviewBatch, sid, slot.name, status='failed',
                                          error_code='cancelled', completed_at=utcnow())
                     elif isinstance(result, BaseException):
@@ -210,8 +227,9 @@ class Orchestrator:
                                      status='invalid' if invalid else 'succeeded', completed_at=utcnow(),
                                      error_code='invalid_response' if invalid else None, **metadata(result))
                         await reconcile_reviews(self.sessions, sid, self.s)
+                        saved_batches.add(slot.name)
+                        evidence.extend(ReviewEvidence(item, identity(result)) for item in valid)
                     await self._persist_answer(save, f'{sid}-{slot.name}-review-save')
-                    evidence.extend(ReviewEvidence(item, identity(result)) for item in valid)
                 async with asyncio.timeout(self.s.expert_budget):
                     await dispatch.generate(self.s.available_routes(slot), 'peer_review',
                                             REVIEW_SYSTEM, prompt, self.s.review_output_tokens, on_received=received)
@@ -272,10 +290,24 @@ class Orchestrator:
                                  final_text=result.text.strip(), completed_at=utcnow(), **values)
                 await self._persist_answer(save, f'{sid}-synthesis-save')
             async with asyncio.timeout(self.s.judge_budget):
-                await dispatch.generate(self.s.available_routes(slot), 'synthesis',
-                                        SYNTHESIS_SYSTEM, prompt, self.s.synthesis_output_tokens,
-                                        winner=winner, on_received=received)
-            await self._settle(sid, 'completed' if evaluation.status == 'completed' else 'partial',
+                result = await isolated_dispatch(
+                    lambda: dispatch.generate(self.s.available_routes(slot), 'synthesis',
+                                              SYNTHESIS_SYSTEM, prompt, self.s.synthesis_output_tokens,
+                                              winner=winner, on_received=received),
+                    f'{sid}-synthesis')
+            if isinstance(result, asyncio.CancelledError):
+                # A saved result remains durable even if later accounting was cancelled.
+                async with self.sessions() as db:
+                    collective = await db.get(CollectiveResult, sid)
+                    already_saved = collective.synthesis_status == 'succeeded'
+                if not already_saved:
+                    await update(self.sessions, CollectiveResult, sid, synthesis_status='failed',
+                                 error_code='cancelled', completed_at=utcnow())
+                await self._settle(sid, 'partial', 'cancelled', 'Synthesis operation was cancelled', start)
+                return
+            if isinstance(result, BaseException):
+                raise result
+            await self._settle(sid, 'completed' if evaluation.status == 'completed' and not local_cancellation else 'partial',
                                'context_budget_exceeded' if budget_limited else None, None, start)
         except (AIError, TimeoutError) as exc:
             code = getattr(exc, 'code', 'timeout')
