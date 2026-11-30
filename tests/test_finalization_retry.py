@@ -96,6 +96,50 @@ async def test_finalization_recovers_after_database_returns(council, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_top_level_finalization_failure_keeps_owner_boundary(council, monkeypatch):
+    orch, sid = council
+    orch.finalization_retry_delay = 0
+    calls = []
+    error = OperationalError("test", {}, Exception("top-level unavailable"))
+
+    async def broken_run(*args):
+        raise RuntimeError("processing failed")
+
+    async def broken_finish(sid, status, code, msg, start):
+        calls.append((status, code))
+        raise error
+
+    monkeypatch.setattr(orch, "_run", broken_run)
+    monkeypatch.setattr(orch, "_finish", broken_finish)
+    with pytest.raises(OperationalError) as caught:
+        await orch.run(sid)
+    assert caught.value is error
+    assert calls == [(None, "internal_error")] * orch.finalization_attempts
+
+
+@pytest.mark.asyncio
+async def test_top_level_cancel_finalization_failure_keeps_owner_boundary(council, monkeypatch):
+    orch, sid = council
+    orch.finalization_retry_delay = 0
+    calls = []
+    error = OperationalError("test", {}, Exception("cancel finalization unavailable"))
+
+    async def cancelled_run(*args):
+        raise asyncio.CancelledError
+
+    async def broken_finish(sid, status, code, msg, start):
+        calls.append((status, code))
+        raise error
+
+    monkeypatch.setattr(orch, "_run", cancelled_run)
+    monkeypatch.setattr(orch, "_finish", broken_finish)
+    with pytest.raises(OperationalError) as caught:
+        await orch.run(sid)
+    assert caught.value is error
+    assert calls == [("interrupted", "process_interrupted")] * orch.finalization_attempts
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["operational", "timeout", "programming"])
 async def test_finalization_retries_are_bounded(council, monkeypatch, caplog, failure):
     orch, sid = council

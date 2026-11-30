@@ -1,10 +1,17 @@
+import asyncio
+import contextvars
+import anyio
 import logging
+import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from uuid import uuid4
+import aiosqlite
 from sqlalchemy import (String, Text, DateTime, Integer, Boolean, ForeignKey,
                         Index, CheckConstraint, event)
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.dialects.sqlite.aiosqlite import AsyncAdapt_aiosqlite_connection
 
 
 def utcnow(): return datetime.now(timezone.utc)
@@ -88,8 +95,278 @@ class JudgeResponse(Base):
     duration_ms: Mapped[int|None] = mapped_column(Integer, nullable=True)
     truncated: Mapped[bool] = mapped_column(Boolean, default=False)
 
+async def _gather_owned(tasks):
+    """Wrap a gather future so it can be owned by _drain."""
+    return await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _drain(task):
+    """Wait for owned work even when the caller is cancelled repeatedly."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+            break
+        except asyncio.CancelledError:
+            cancelled = True
+            with anyio.CancelScope(shield=True):
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+    task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+_DB_CANCELLATION_ALLOWED = contextvars.ContextVar('db_cancellation_allowed', default=False)
+
+
+@contextmanager
+def allow_db_cancellation():
+    """Opt a persistence save into observing cancellation at its DB await.
+
+    Ordinary DB work is drained on cancellation so SQLAlchemy cannot invalidate
+    a connection while aiosqlite is still using its raw sqlite3 handle.
+    """
+    token = _DB_CANCELLATION_ALLOWED.set(True)
+    try:
+        yield
+    finally:
+        _DB_CANCELLATION_ALLOWED.reset(token)
+
+
+async def _drain_quietly(task):
+    """Wait for a DB operation without replacing the caller's cancellation."""
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+            break
+        except asyncio.CancelledError:
+            with anyio.CancelScope(shield=True):
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        pass
+    try:
+        task.result()
+    except BaseException:
+        pass
+
+
+async def _cancellation_safe_db(operation):
+    """Run DB work in an owned task and drain it before propagating cancel.
+
+    Cancelling the SQLAlchemy await directly invalidates the connection while
+    the aiosqlite worker may still be inside sqlite3.  That can leave the
+    database locked even after every Python connection object reports closed.
+    """
+    if _DB_CANCELLATION_ALLOWED.get():
+        return await operation
+    task = asyncio.create_task(operation, name=asyncio.current_task().get_name())
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await _drain_quietly(task)
+        raise
+
+
+_BACKGROUND_CLOSES = set()
+_BACKGROUND_CLOSE_ERRORS = {}
+_BACKGROUND_CLOSE_REPORTED_TASKS = set()
+_original_adapter_close = AsyncAdapt_aiosqlite_connection.close
+
+
+def pending_background_closes():
+    """Return SQLite close tasks that still need to finish."""
+    return tuple(task for task in _BACKGROUND_CLOSES if not task.done())
+
+
+def _remember_background_close_error(task, error):
+    """Record one close failure per task, even if callback and drain see it."""
+    if task in _BACKGROUND_CLOSE_REPORTED_TASKS:
+        return False
+    if task in _BACKGROUND_CLOSE_ERRORS:
+        return False
+    _BACKGROUND_CLOSE_ERRORS[task] = error
+    return True
+
+
+async def drain_background_closes(errors=None):
+    """Wait for every app-owned background SQLite close, including new ones.
+
+    The drain is intentionally not bounded by a hard deadline.  Abandoning a
+    close that still owns a raw sqlite3 handle would reintroduce the lock
+    corruption protected against by the cancellation-safe connection layer.
+    If this coroutine is cancelled, it still drains every close task and then
+    re-raises cancellation so the caller can finish its other cleanup stages.
+
+    Close failures are transferred to ``errors`` only after every close task
+    has been drained.  The registry is cleared after that transfer, never
+    before it.  Each task is marked as reported so a late done-callback cannot
+    add the same failure twice.
+    """
+    cancelled = False
+    while True:
+        tasks = [task for task in tuple(_BACKGROUND_CLOSES) if not task.done()]
+        if not tasks:
+            # Let completion callbacks remove finished tasks and report their
+            # exceptions.  Shield the single yield so repeated cancellation
+            # cannot turn this into a busy loop.
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                cancelled = True
+                with anyio.CancelScope(shield=True):
+                    await asyncio.sleep(0)
+            if not any(not task.done() for task in _BACKGROUND_CLOSES):
+                break
+            continue
+        waiter = asyncio.create_task(
+            _gather_owned(tasks),
+            name='background-sqlite-close-drain',
+        )
+        try:
+            await _drain(waiter)
+        except asyncio.CancelledError:
+            cancelled = True
+        for task, result in zip(tasks, waiter.result()):
+            if not isinstance(result, BaseException):
+                continue
+            if not isinstance(result, Exception) or _remember_background_close_error(task, result):
+                logging.getLogger('db').warning(
+                    'background connection close failed during shutdown',
+                    exc_info=(type(result), result, result.__traceback__),
+                )
+    collected = []
+    # Transfer first, then clear.  A callback that runs after this point sees
+    # the task in the reported set and cannot append a duplicate.
+    for task, error in list(_BACKGROUND_CLOSE_ERRORS.items()):
+        if task in _BACKGROUND_CLOSE_REPORTED_TASKS:
+            continue
+        if errors is not None:
+            errors.append(error)
+        _BACKGROUND_CLOSE_REPORTED_TASKS.add(task)
+        collected.append(error)
+    _BACKGROUND_CLOSE_ERRORS.clear()
+    if cancelled:
+        raise asyncio.CancelledError
+    return collected
+
+
+def _background_close_done(task):
+    _BACKGROUND_CLOSES.discard(task)
+    if task.cancelled():
+        logging.getLogger('db').warning('background connection close was cancelled')
+        return
+    try:
+        error = task.exception()
+    except BaseException:
+        return
+    if error is not None:
+        recorded = (
+            isinstance(error, Exception)
+            and _remember_background_close_error(task, error)
+        )
+        if recorded or not isinstance(error, Exception):
+            logging.getLogger('db').warning(
+                'background connection close failed',
+                exc_info=(type(error), error, error.__traceback__),
+            )
+
+
+def _cancellation_safe_adapter_close(self):
+    """Start cleanup when SQLAlchemy invalidates from an already-cancelled task.
+
+    ``await_only`` cannot start a coroutine once the current task has a pending
+    cancellation, so the ordinary adapter close would be skipped entirely.
+    A background task owns the close instead; the raw sqlite3 handle must not
+    be dropped just because its owner is unwinding.
+    """
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        close_task = asyncio.create_task(self._connection.close())
+        _BACKGROUND_CLOSES.add(close_task)
+        close_task.add_done_callback(_background_close_done)
+        return
+    return _original_adapter_close(self)
+
+
+AsyncAdapt_aiosqlite_connection.close = _cancellation_safe_adapter_close
+
+
+class CancellationSafeAiosqliteConnection(aiosqlite.Connection):
+    """Close the underlying SQLite handle even if the closer is cancelled.
+
+    SQLAlchemy invalidates a connection when a DB await is cancelled.  The
+    invalidation then calls ``close()`` from the already-cancelled task.  A
+    plain aiosqlite close drops its reference to the sqlite3 connection in a
+    ``finally`` block when that await is cancelled, leaving the raw handle
+    open with its write transaction.  Run the real close in its own task and
+    drain it before propagating cancellation.
+    """
+
+    async def close(self):
+        if self._connection is None:
+            return
+        task = asyncio.create_task(super().close())
+        await _drain(task)
+
+
+class CancellationSafeSession(AsyncSession):
+    """Drain DB work and session close before propagating cancellation."""
+
+    async def execute(self, *args, **kwargs):
+        return await _cancellation_safe_db(super().execute(*args, **kwargs))
+
+    async def get(self, *args, **kwargs):
+        return await _cancellation_safe_db(super().get(*args, **kwargs))
+
+    async def scalar(self, *args, **kwargs):
+        return await _cancellation_safe_db(super().scalar(*args, **kwargs))
+
+    async def scalars(self, *args, **kwargs):
+        return await _cancellation_safe_db(super().scalars(*args, **kwargs))
+
+    async def commit(self):
+        return await _cancellation_safe_db(super().commit())
+
+    async def flush(self, *args, **kwargs):
+        return await _cancellation_safe_db(super().flush(*args, **kwargs))
+
+    async def rollback(self):
+        return await _cancellation_safe_db(super().rollback())
+
+    async def __aexit__(self, exc_type, exc, tb):
+        task = asyncio.create_task(self.close())
+        try:
+            await _drain(task)
+        except asyncio.CancelledError:
+            if exc_type is None:
+                raise
+        return False
+
+
+async def _cancellation_safe_connect(database, *, iter_chunk_size=64, **kwargs):
+    """aiosqlite creator used by SQLAlchemy for cancellation-safe cleanup."""
+    if isinstance(database, bytes):
+        database = database.decode('utf-8')
+
+    def connector():
+        return sqlite3.connect(database, **kwargs)
+
+    connection = CancellationSafeAiosqliteConnection(connector, iter_chunk_size)
+    connection.daemon = True
+    return await connection
+
+
 async def init_db(url):
-    engine=create_async_engine(url, connect_args={'timeout':5})
+    engine=create_async_engine(url, connect_args={
+        'timeout': 5,
+        'async_creator_fn': _cancellation_safe_connect,
+    })
     try:
         @event.listens_for(engine.sync_engine, 'connect')
         def _sqlite(dbapi_conn, _):
@@ -98,7 +375,7 @@ async def init_db(url):
         async with engine.connect() as conn:
             await migrate(conn)
             await conn.exec_driver_sql('PRAGMA journal_mode=WAL')
-        return engine, async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        return engine, async_sessionmaker(engine, class_=CancellationSafeSession, expire_on_commit=False)
     except BaseException:
         # Ownership transfers to the caller only after successful initialization.
         try:await engine.dispose()

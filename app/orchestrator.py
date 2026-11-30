@@ -1,16 +1,22 @@
 
 import asyncio
 import logging
+import anyio
 import time
 
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
-from .db import CouncilSession, ExpertResponse, JudgeResponse, utcnow, elapsed_ms
+from .db import (CouncilSession, ExpertResponse, JudgeResponse, utcnow, elapsed_ms,
+                 allow_db_cancellation)
 from .ai import AIError
 
 
 log = logging.getLogger("council")
+
+class FinalizationFailure(Exception):
+    """A finalization attempt exhausted its policy; do not reclassify it."""
+
 
 EXPERT_SYSTEM = (
     "Ты эксперт: дай самостоятельный, аргументированный ответ на вопрос. "
@@ -32,18 +38,20 @@ class Orchestrator:
             # Covers both stages, semaphore waits and ordinary DB work.
             async with asyncio.timeout(self.s.council_budget):
                 await self._run(sid, start)
+        except FinalizationFailure as exc:
+            raise exc.__cause__ from exc
         except asyncio.CancelledError:
-            await self._settle(sid, "interrupted", "process_interrupted",
-                               "Execution stopped", start)
+            await self._settle_cause(sid, "interrupted", "process_interrupted",
+                                     "Execution stopped", start)
             raise
         except TimeoutError:
-            await self._settle(sid, None, "deadline_exceeded",
-                               "Council time budget exceeded", start)
+            await self._settle_cause(sid, None, "deadline_exceeded",
+                                     "Council time budget exceeded", start)
         except Exception:
             # Session boundary: log unexpected failures, never treat them as success.
             log.exception("council internal failure session=%s", sid)
-            await self._settle(sid, None, "internal_error",
-                               "Council processing failed", start)
+            await self._settle_cause(sid, None, "internal_error",
+                                     "Council processing failed", start)
 
     persistence_timeout = 10.0
 
@@ -54,8 +62,17 @@ class Orchestrator:
         while not task.done():
             try:
                 await asyncio.shield(task)
+                break
             except asyncio.CancelledError:
                 cancelled = True
+                # Keep the first cancellation observable, then shield only the
+                # repeated-cancellation drain to avoid level-cancellation spin.
+                with anyio.CancelScope(shield=True):
+                    while not task.done():
+                        try:
+                            await asyncio.shield(task)
+                        except asyncio.CancelledError:
+                            cancelled = True
         task.result()
         if cancelled:
             raise asyncio.CancelledError
@@ -64,7 +81,8 @@ class Orchestrator:
         async def bounded():
             # No AI work here: only a short, cancellation-safe persistence allowance.
             async with asyncio.timeout(self.persistence_timeout):
-                await save()
+                with allow_db_cancellation():
+                    await save()
 
         await self._await_owned(asyncio.create_task(bounded(), name=name))
 
@@ -101,6 +119,20 @@ class Orchestrator:
         # its bounds, including when shutdown cancels the owner repeatedly.
         await self._await_owned(asyncio.create_task(save(), name=f"{sid}-finalize"))
 
+    async def _settle_checked(self, *args):
+        """Single finalization boundary: never reclassify an exhausted write."""
+        try:
+            await self._settle(*args)
+        except Exception as exc:
+            raise FinalizationFailure('Council finalization failed') from exc
+
+    async def _settle_cause(self, *args):
+        """Unwrap a finalization failure at the owner boundary."""
+        try:
+            await self._settle_checked(*args)
+        except FinalizationFailure as exc:
+            raise exc.__cause__ from exc
+
     async def _run(self, sid, start):
         from .collective_ai import CollectiveAI
         from .collective_db import CollectiveResult, ReviewBatch, PeerReview
@@ -109,6 +141,8 @@ class Orchestrator:
         from .reviews import ModelIdentity, ReviewEvidence, evaluate
         from dataclasses import asdict
         import json
+
+        settle = self._settle_checked
 
         slots = self.s.collective_participants
         async with self.sessions() as db:
@@ -180,11 +214,13 @@ class Orchestrator:
                         async def save():
                             if not result.text.strip():
                                 raise AIError('empty_response', 'Empty participant answer')
-                            await update(self.sessions, ExpertResponse, sid, slot.name,
+                            saved = await update(self.sessions, ExpertResponse, sid, slot.name,
                                          status='succeeded', text=result.text.strip(),
                                          finished_at=utcnow(), duration_ms=int((time.monotonic()-t)*1000),
                                          usage={key:getattr(result,key) for key in ('prompt_tokens','completion_tokens','total_tokens','usage_source')},
                                          **metadata(result))
+                            if not saved:
+                                raise RuntimeError('Participant answer already persisted')
                             answers[slot.name], identities[slot.name] = result.text.strip(), identity(result)
                         await self._persist_answer(save, f'{sid}-{slot.name}-save')
                     await dispatch.generate(routes, 'generation', system, question,
@@ -214,21 +250,12 @@ class Orchestrator:
                 async def received(result):
                     valid, invalid = parse_package(result.text, slot.name, mapping)
                     async def save():
-                        # Only the existing evaluator decides which identities/votes
-                        # are independent. Include persisted batch evidence so an
-                        # interrupted stage cannot leave correlated votes succeeded.
-                        from .collective_store import reconcile_reviews
-                        for item in valid:
-                            await save_review(self.sessions, sid, item)
-                        for target in invalid:
-                            await update(self.sessions, PeerReview, sid, slot.name, target,
-                                         status='invalid', rationale='invalid_response')
-                        await update(self.sessions, ReviewBatch, sid, slot.name,
-                                     status='invalid' if invalid else 'succeeded', completed_at=utcnow(),
-                                     error_code='invalid_response' if invalid else None, **metadata(result))
-                        await reconcile_reviews(self.sessions, sid, self.s)
-                        saved_batches.add(slot.name)
-                        evidence.extend(ReviewEvidence(item, identity(result)) for item in valid)
+                        from .collective_store import save_review_package
+                        saved = await save_review_package(
+                            self.sessions, sid, slot.name, valid, invalid, result, self.s)
+                        if saved:
+                            saved_batches.add(slot.name)
+                            evidence.extend(ReviewEvidence(item, identity(result)) for item in valid)
                     await self._persist_answer(save, f'{sid}-{slot.name}-review-save')
                 async with asyncio.timeout(self.s.expert_budget):
                     await dispatch.generate(self.s.available_routes(slot), 'peer_review',
@@ -236,7 +263,9 @@ class Orchestrator:
             except asyncio.CancelledError:
                 raise
             except SQLAlchemyError:
-                raise
+                log.exception('review persistence failure session=%s slot=%s', sid, slot.name)
+                await update(self.sessions, ReviewBatch, sid, slot.name, status='failed',
+                             error_code='storage_error', completed_at=utcnow())
             except (AIError, TimeoutError) as exc:
                 await update(self.sessions, ReviewBatch, sid, slot.name, status='failed',
                              error_code=getattr(exc, 'code', 'timeout'), completed_at=utcnow())
@@ -268,7 +297,7 @@ class Orchestrator:
         if evaluation.winner is None:
             await update(self.sessions, CollectiveResult, sid, synthesis_status='skipped',
                          error_code=evaluation.reason)
-            await self._settle(sid, None, 'context_budget_exceeded' if budget_limited else evaluation.reason,
+            await settle(sid, None, 'context_budget_exceeded' if budget_limited else evaluation.reason,
                                'No independently established winner', start)
             return
         winner = identities[evaluation.winner].canonical_id
@@ -303,17 +332,21 @@ class Orchestrator:
                 if not already_saved:
                     await update(self.sessions, CollectiveResult, sid, synthesis_status='failed',
                                  error_code='cancelled', completed_at=utcnow())
-                await self._settle(sid, 'partial', 'cancelled', 'Synthesis operation was cancelled', start)
+                await settle(sid, 'partial', 'cancelled', 'Synthesis operation was cancelled', start)
                 return
             if isinstance(result, BaseException):
                 raise result
-            await self._settle(sid, 'completed' if evaluation.status == 'completed' and not local_cancellation else 'partial',
+            await settle(sid, 'completed' if evaluation.status == 'completed' and not local_cancellation else 'partial',
                                'context_budget_exceeded' if budget_limited else None, None, start)
         except (AIError, TimeoutError) as exc:
             code = getattr(exc, 'code', 'timeout')
-            await update(self.sessions, CollectiveResult, sid, synthesis_status='failed', error_code=code,
-                         completed_at=utcnow())
-            await self._settle(sid, 'partial', code, 'Corrective synthesis could not complete', start)
+            async with self.sessions() as db:
+                collective = await db.get(CollectiveResult, sid)
+                already_saved = collective.synthesis_status == 'succeeded'
+            if not already_saved:
+                await update(self.sessions, CollectiveResult, sid, synthesis_status='failed', error_code=code,
+                             completed_at=utcnow())
+            await settle(sid, 'partial', code, 'Corrective synthesis could not complete', start)
 
     @staticmethod
     def _synthesis_input(question, answers, evidence, evaluation):
@@ -342,10 +375,18 @@ class Orchestrator:
             await db.commit()
 
     async def _finish(self, sid, status, code, msg, start):
+        from sqlalchemy import update as sql_update
         async with self.sessions() as db:
-            row = await db.get(CouncilSession, sid)
-            if row is None or row.status in {"completed", "partial", "failed", "interrupted"}:
+            # Claim the SQLite write lock before reading any state. The conditional
+            # no-op also rechecks terminality after another finalizer commits; all
+            # child changes and the claim roll back together if finalization fails.
+            claimed = await db.execute(sql_update(CouncilSession).where(
+                CouncilSession.id == sid,
+                CouncilSession.status.not_in({"completed", "partial", "failed", "interrupted"}),
+            ).values(status=CouncilSession.status, updated_at=CouncilSession.updated_at))
+            if claimed.rowcount != 1:
                 return
+            row = await db.get(CouncilSession, sid)
             experts = list((await db.execute(select(ExpertResponse).where(
                 ExpertResponse.session_id == sid
             ))).scalars())

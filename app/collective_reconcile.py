@@ -15,7 +15,9 @@ async def reconcile(db, sid, settings):
     evidence=[]
     for row in rows:
         batch=batches.get(row.reviewer_slot)
-        if row.score is None or batch is None or batch.completed_at is None:
+        if ((row.status == 'invalid' and row.rationale == 'invalid_response')
+                or row.score is None or batch is None or batch.completed_at is None
+                or batch.status not in {'succeeded', 'invalid'}):
             continue
         review=Review.model_validate_json(json.dumps(dict(reviewer=row.reviewer_slot,target=row.target_slot,
             correctness=row.correctness,reasoning=row.reasoning,completeness=row.completeness,
@@ -27,11 +29,17 @@ async def reconcile(db, sid, settings):
     evaluation=evaluate(settings.collective_participants,identities,evidence,settings.capability_ratings,parent.task_type)
     rejected={(r,t):reason for r,t,reason in evaluation.rejected}
     for row in rows:
-        if row.score is not None:
+        batch = batches.get(row.reviewer_slot)
+        if (row.status == 'succeeded' and (batch is None or batch.completed_at is None
+                or batch.status not in {'succeeded', 'invalid'})):
+            row.status = 'invalid'
+        if (not (row.status == 'invalid' and row.rationale == 'invalid_response')
+                and row.score is not None and batch is not None
+                and batch.completed_at is not None and batch.status in {'succeeded', 'invalid'}):
             reason=rejected.get((row.reviewer_slot,row.target_slot))
             if reason:
                 row.status='invalid'
                 # Preserve original rationale; rejection is derived separately in coverage.
-            elif batches[row.reviewer_slot].completed_at is not None:
+            else:
                 row.status='succeeded'
     return evaluation

@@ -6,18 +6,95 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select, func, text
 from .config import Settings
-from .db import init_db, CouncilSession, ExpertResponse, JudgeResponse, utcnow, elapsed_ms
+from .db import (init_db, CouncilSession, ExpertResponse, JudgeResponse, utcnow, elapsed_ms,
+                 _drain, _gather_owned, drain_background_closes,
+                 pending_background_closes)
 from .ai import FreeLMClient
 from .orchestrator import Orchestrator
 from .schemas import *
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(name)s %(message)s')
 TERMINAL={'completed','partial','failed','interrupted'}
 class TaskManager:
-    def __init__(self,limit):self.limit=limit;self.tasks={};self.reserved=0;self.stopping=False
+    """Own registered councils and the acceptance work that precedes them.
+
+    ``shutdown_grace`` is a diagnostic/cooperative budget per phase, not a hard
+    process deadline.  Once it expires, cooperative tasks are cancelled and
+    still drained without a timeout: forcibly abandoning an aiosqlite worker
+    would reintroduce the SQLite lock corruption prevented by Stage 5.3.
+    Cancellation of shutdown itself is remembered and re-raised only after the
+    owned work has been drained.
+    """
+
+    def __init__(self,limit):
+        self.limit=limit
+        self.tasks={}
+        self.reserved=0
+        self.stopping=False
+        self._accepting={}
+        self._accepting_by_task={}
+        self._next_acceptance=0
+
+    @staticmethod
+    def _describe_task(task):
+        if task is None:return 'unknown'
+        coro=task.get_coro()
+        kind=getattr(coro,'__qualname__',type(coro).__name__)
+        return f'{task.get_name()} type={kind} done={task.done()} cancelled={task.cancelled()}'
+
+    def admit(self):
+        """Atomically pass admission and account for the acceptance operation."""
+        if self.stopping or len(self.tasks)+self.reserved>=self.limit:return None
+        task=asyncio.current_task()
+        token=self._next_acceptance;self._next_acceptance+=1
+        self._accepting[token]=task
+        self._accepting_by_task.setdefault(task,[]).append(token)
+        self.reserved+=1
+        if task is not None:
+            # A request can be cancelled before its first coroutine step, when
+            # create()'s finally has not run yet.  The callback still returns
+            # the reservation, so stop() can never leak it.
+            task.add_done_callback(
+                lambda _task,token=token:self.finish_acceptance(token)
+            )
+        return token
+
     def reserve(self):
-        if self.stopping or len(self.tasks)+self.reserved>=self.limit:return False
-        self.reserved+=1;return True
-    def release(self):self.reserved=max(0,self.reserved-1)
+        """Backward-compatible boolean admission API."""
+        return self.admit() is not None
+
+    def finish_acceptance(self,token):
+        owner=self._accepting.pop(token,None)
+        if owner is None:return
+        tokens=self._accepting_by_task.get(owner)
+        if tokens:
+            try:tokens.remove(token)
+            except ValueError:pass
+            if not tokens:self._accepting_by_task.pop(owner,None)
+        self.reserved=max(0,self.reserved-1)
+
+    def release(self):
+        """Backward-compatible release for the current task's reservation."""
+        task=asyncio.current_task()
+        tokens=self._accepting_by_task.get(task)
+        if tokens:
+            self.finish_acceptance(tokens[-1])
+            return
+        # Compatibility for callers that reserve and release in different
+        # tasks.  Token-owned reservations remain visible to stop().
+        self.reserved=max(0,self.reserved-1)
+
+    def _release_done_acceptances(self):
+        for token,task in list(self._accepting.items()):
+            if task is None or task.done():
+                self.finish_acceptance(token)
+
+    def pending_tasks(self):
+        pending,seen=[],set()
+        for task in (*self._accepting.values(),*self.tasks.values()):
+            if task is not None and not task.done() and task not in seen:
+                seen.add(task);pending.append(task)
+        return pending
+
     def register(self,sid,coro):
         if self.stopping:
             coro.close()
@@ -31,12 +108,129 @@ class TaskManager:
                     if exc is not None:logging.getLogger('tasks').error('council task failed session=%s',sid,exc_info=(type(exc),exc,exc.__traceback__))
                 except Exception:logging.getLogger('tasks').exception('task callback failure')
         task.add_done_callback(done)
+
+    async def _drain_acceptances(self,grace):
+        log=logging.getLogger('shutdown')
+        cancelled=False
+        current=asyncio.current_task()
+        self._release_done_acceptances()
+        pending=[task for task in self._accepting.values()
+                 if task is not None and task is not current and not task.done()]
+        if pending:
+            try:
+                _,pending=await asyncio.wait(pending,timeout=grace)
+            except asyncio.CancelledError:
+                cancelled=True
+                pending=[task for task in self._accepting.values()
+                         if task is not None and task is not current and not task.done()]
+            if pending:
+                if cancelled:
+                    log.warning(
+                        'shutdown was cancelled with %d acceptance operation(s) '
+                        'still active; cancelling and draining: %s',
+                        len(pending),', '.join(self._describe_task(task) for task in pending),
+                    )
+                else:
+                    log.warning(
+                        'shutdown grace=%.3fs expired with %d acceptance operation(s) '
+                        'still active; cancelling: %s',
+                        grace,len(pending),', '.join(self._describe_task(task) for task in pending),
+                    )
+                for task in pending:task.cancel()
+                pending=[task for task in pending if not task.done()]
+                if pending:
+                    waiter=asyncio.create_task(
+                        _gather_owned(pending),
+                        name='shutdown-acceptance-drain',
+                    )
+                    try:await _drain(waiter)
+                    except asyncio.CancelledError:cancelled=True
+        self._release_done_acceptances()
+        if self.reserved:
+            log.warning('shutdown left %d acceptance reservation(s) reserved',self.reserved)
+        return cancelled
+
     async def stop(self,grace):
-        self.stopping=True;tasks=list(self.tasks.values())
+        """Close admission, wait for accepted requests, then cancel councils.
+
+        Every phase drains owned work even after repeated cancellation of this
+        shutdown task.  The final CancelledError is raised only after the drain
+        is complete, so the lifespan can still close other resources first.
+        """
+        log=logging.getLogger('shutdown')
+        self.stopping=True
+        cancelled=await self._drain_acceptances(grace)
+        tasks=list(self.tasks.values())
+        pending=[]
         if tasks:
-            _,pending=await asyncio.wait(tasks,timeout=grace)
-            for t in pending:t.cancel()
-            if pending:await asyncio.gather(*pending,return_exceptions=True)
+            if cancelled:
+                # Shutdown itself was cancelled while waiting for accepted
+                # requests.  Do not spend another grace period before
+                # cancelling active councils; still drain them fully.
+                pending=[task for task in tasks if not task.done()]
+            else:
+                try:
+                    _,pending=await asyncio.wait(tasks,timeout=grace)
+                except asyncio.CancelledError:
+                    cancelled=True
+                    pending=[task for task in tasks if not task.done()]
+        if pending:
+            if cancelled:
+                log.warning(
+                    'shutdown was cancelled with %d active council task(s) '
+                    'still running; cancelling and draining: %s',
+                    len(pending),', '.join(self._describe_task(task) for task in pending),
+                )
+            else:
+                log.warning(
+                    'shutdown grace=%.3fs expired with %d active council task(s) '
+                    'still running; cancelling: %s',
+                    grace,len(pending),', '.join(self._describe_task(task) for task in pending),
+                )
+            current=asyncio.current_task()
+            for task in pending:
+                if task is not current:task.cancel()
+            pending=[task for task in pending if not task.done()]
+            if pending:
+                waiter=asyncio.create_task(
+                    _gather_owned(pending),
+                    name='shutdown-council-drain',
+                )
+                try:await _drain(waiter)
+                except asyncio.CancelledError:cancelled=True
+        leftovers=[task for task in tasks if not task.done()]
+        if leftovers:
+            log.error(
+                'shutdown left %d owned council task(s) pending: %s',
+                len(leftovers),', '.join(self._describe_task(task) for task in leftovers),
+            )
+        if cancelled:
+            raise asyncio.CancelledError
+
+
+async def _run_shutdown_step(label,operation,errors,cancellation,logger):
+    """Run one cleanup step as owned work and always return to the caller."""
+    task=asyncio.create_task(operation(),name=f'shutdown-{label}')
+    try:
+        await _drain(task)
+    except asyncio.CancelledError as exc:
+        if cancellation[0] is None:cancellation[0]=exc
+    except Exception as exc:
+        errors.append(exc)
+        logger.exception('shutdown step failed: %s',label)
+        current=asyncio.current_task()
+        if current is not None and current.cancelling() and cancellation[0] is None:
+            cancellation[0]=asyncio.CancelledError()
+    result=None
+    if task.done() and not task.cancelled():
+        try:result=task.result()
+        except Exception:
+            # _drain already recorded a task exception.  A failure after a
+            # cancellation was re-raised is also already visible in errors.
+            pass
+    return result
+
+
 def create_app(settings=None,ai_client=None):
     s=settings or Settings();injected=ai_client
     @asynccontextmanager
@@ -62,7 +256,7 @@ def create_app(settings=None,ai_client=None):
                     if row.protocol_version != 2:
                         continue
                     from .collective_reconcile import reconcile
-                    await reconcile(db,row.id,settings)
+                    await reconcile(db,row.id,s)
                     for model in (ReviewBatch, PeerReview):
                         for child in (await db.scalars(select(model).where(model.session_id==row.id))).all():
                             if child.status in ('pending','running'):
@@ -87,24 +281,141 @@ def create_app(settings=None,ai_client=None):
         try:yield
         finally:
             app.state.ready=False
-            try:
-                await app.state.manager.stop(s.shutdown_grace)
-                # Includes accepted tasks cancelled before their first coroutine step.
-                async with sessions() as db:
-                    unfinished=list((await db.scalars(select(CouncilSession.id).where(CouncilSession.status.in_(['pending','running'])))).all())
-                orch=Orchestrator(s,sessions,app.state.ai,app.state.ai_sem)
-                failures=[]
-                for sid in unfinished:
-                    try:
-                        await orch._settle(sid,'interrupted','process_interrupted','Execution stopped',None)
-                    except Exception as exc:
-                        logging.getLogger('tasks').exception('shutdown finalization failed session=%s',sid)
-                        failures.append(exc)
-                if failures:
-                    raise ExceptionGroup('Shutdown session finalization failed',failures)
-            finally:
-                try:await app.state.ai.close()
-                finally:await engine.dispose()
+            log=logging.getLogger('shutdown')
+            errors=[];cancellation=[None]
+            manager=app.state.manager
+            # Close admission synchronously before any await: a cancellation
+            # between task creation and its first step must not reopen the gate.
+            manager.stopping=True
+            # Phase A+B+C: accepted requests drain first, then active councils
+            # get the existing grace, then remaining councils are cancelled and
+            # drained by their owners.
+            await _run_shutdown_step(
+                'task-manager',lambda:manager.stop(s.shutdown_grace),
+                errors,cancellation,log,
+            )
+            if manager.pending_tasks():
+                log.error(
+                    'owned tasks still pending after stop; retrying cancellation drain: %s',
+                    ', '.join(manager._describe_task(task) for task in manager.pending_tasks()),
+                )
+                await _run_shutdown_step(
+                    'task-manager-retry',lambda:manager.stop(0),
+                    errors,cancellation,log,
+                )
+            # Release raw SQLite handles created by cancelled owners before
+            # finalization tries to claim a new write transaction.
+            await _run_shutdown_step(
+                'background-sqlite-close-after-councils',
+                lambda:drain_background_closes(errors),
+                errors,cancellation,log,
+            )
+            owned_clear=not manager.pending_tasks()
+            if owned_clear:
+                async def unfinished_sessions():
+                    async with sessions() as db:
+                        # Includes accepted tasks cancelled before their first step.
+                        return list((await db.scalars(select(CouncilSession.id).where(
+                            CouncilSession.status.in_(['pending','running'])
+                        ))).all())
+                unfinished=await _run_shutdown_step(
+                    'query-unfinished',unfinished_sessions,errors,cancellation,log,
+                )
+                if unfinished:
+                    orch=Orchestrator(s,sessions,app.state.ai,app.state.ai_sem)
+                    for sid in unfinished:
+                        await _run_shutdown_step(
+                            f'finalization session={sid}',
+                            lambda sid=sid:orch._settle(
+                                sid,'interrupted','process_interrupted',
+                                'Execution stopped',None,
+                            ),
+                            errors,cancellation,logging.getLogger('tasks'),
+                        )
+            else:
+                log.error('skipping unfinished-session finalization while owned tasks remain')
+                errors.append(RuntimeError('owned tasks remained pending after shutdown retry'))
+            # SQLite closes created by cancelled owners must finish before the
+            # engine is disposed.  Repeat after dispose for closes it may create.
+            await _run_shutdown_step(
+                'background-sqlite-close',
+                lambda:drain_background_closes(errors),
+                errors,cancellation,log,
+            )
+            # Phase D: both resource closes are always attempted, even after a
+            # finalization error or repeated external cancellation.
+            await _run_shutdown_step(
+                'ai-close',app.state.ai.close,errors,cancellation,log,
+            )
+            await _run_shutdown_step(
+                'background-sqlite-close-before-engine',
+                lambda:drain_background_closes(errors),
+                errors,cancellation,log,
+            )
+            pending_owned=manager.pending_tasks()
+            pending_closes_before_engine=pending_background_closes()
+            blockers=[]
+            if pending_owned:blockers.append('owned tasks')
+            if pending_closes_before_engine:blockers.append('background SQLite closes')
+            if blockers:
+                detail=(', '.join(manager._describe_task(task) for task in pending_owned)
+                        or 'no owned task details; close tasks are still active')
+                log.error(
+                    'refusing engine.dispose while %s remain: %s',
+                    ' and '.join(blockers),detail,
+                )
+                # The pending-owned case already has a root-cause error from
+                # the retry above; do not duplicate it.  Close-task blockers
+                # need their own visible error.
+                if not pending_owned or not any(
+                    'owned tasks remained' in str(error) for error in errors
+                ):
+                    errors.append(RuntimeError(
+                        'engine.dispose skipped while ' + ' and '.join(blockers) + ' remain'
+                    ))
+            else:
+                await _run_shutdown_step(
+                    'engine-dispose',engine.dispose,errors,cancellation,log,
+                )
+            await _run_shutdown_step(
+                'background-sqlite-close-final',
+                lambda:drain_background_closes(errors),
+                errors,cancellation,log,
+            )
+            pending_closes=pending_background_closes()
+            if pending_closes:
+                log.error(
+                    'shutdown left %d background SQLite close task(s) pending',
+                    len(pending_closes),
+                )
+                errors.append(RuntimeError('background SQLite close tasks remained pending'))
+            pending_owned_final=manager.pending_tasks()
+            if pending_owned_final:
+                log.error(
+                    'shutdown ended with %d owned task(s) still pending: %s',
+                    len(pending_owned_final),
+                    ', '.join(manager._describe_task(task) for task in pending_owned_final),
+                )
+                if not any('owned tasks remained' in str(error) for error in errors):
+                    errors.append(RuntimeError('owned tasks remained at shutdown end'))
+            if manager.reserved:
+                log.error(
+                    'shutdown ended with %d acceptance reservation(s) reserved',
+                    manager.reserved,
+                )
+                errors.append(RuntimeError('acceptance reservations remained at shutdown end'))
+            if errors:
+                if cancellation[0] is not None:
+                    for error in errors:
+                        cancellation[0].add_note(f'shutdown error: {error!r}')
+                    log.error(
+                        'shutdown cancelled with %d cleanup error(s); see logged tracebacks',
+                        len(errors),
+                    )
+                    raise cancellation[0]
+                raise ExceptionGroup('Shutdown failed',errors)
+            if cancellation[0] is not None:
+                raise cancellation[0]
     app=FastAPI(title='FreeAICouncil',version='1.0.0',lifespan=lifespan);app.state.settings=s;app.state.ready=False
     static=Path(__file__).parent/'static';app.mount('/static',StaticFiles(directory=static),name='static')
     @app.middleware('http')
@@ -130,7 +441,11 @@ def create_app(settings=None,ai_client=None):
         ok,reason=can_accept()
         if not ok:raise HTTPException(503,detail={'code':reason,'message':'New councils are temporarily unavailable'})
         mgr=app.state.manager
-        if not mgr.reserve():raise HTTPException(429,detail={'code':'council_capacity_exceeded','message':'Council capacity is full'})
+        acceptance=mgr.admit()
+        if acceptance is None:
+            if mgr.stopping:
+                raise HTTPException(503,detail={'code':'not_ready','message':'New councils are temporarily unavailable'})
+            raise HTTPException(429,detail={'code':'council_capacity_exceeded','message':'Council capacity is full'})
         sid=str(uuid.uuid4())
         try:
             async with app.state.sessions() as db:
@@ -149,7 +464,7 @@ def create_app(settings=None,ai_client=None):
             logging.getLogger('api').exception('failed to accept council')
             await Orchestrator(s,app.state.sessions,app.state.ai,app.state.ai_sem)._settle(sid,'failed','storage_or_registration_error','Could not start council',time.monotonic())
             raise HTTPException(503,detail={'code':'storage_or_registration_error','message':'Could not start council'})
-        finally:mgr.release()
+        finally:mgr.finish_acceptance(acceptance)
     @app.post('/api/council',status_code=202,response_model=Accepted)
     async def post_council(body:CouncilIn,response:Response):
         sid=await create(body.question);url=f'/api/council/{sid}';response.headers['Location']=url;return Accepted(session_id=sid,status='pending',status_url=url)

@@ -38,6 +38,33 @@ def metadata(result):
 
 async def update(sessions, model, sid, slot=None, target=None, usage=None, **values):
     async with sessions() as db:
+        if model is ExpertResponse:
+            # Serialize competing writes before reading the row. A received answer
+            # and its usage snapshot are one first-success-wins transaction.
+            claimed = await db.execute(sql_update(ExpertResponse).where(
+                ExpertResponse.session_id == sid, ExpertResponse.expert_slot == slot,
+                ExpertResponse.status != 'succeeded',
+            ).values(status=ExpertResponse.status))
+            if claimed.rowcount == 0:
+                await get_child(db, model, sid, slot, target)  # Preserve missing-row errors.
+                return False
+        if model is CollectiveResult and 'synthesis_status' in values:
+            claimed = await db.execute(sql_update(CollectiveResult).where(
+                CollectiveResult.session_id == sid, CollectiveResult.synthesis_status != 'succeeded',
+            ).values(synthesis_status=CollectiveResult.synthesis_status,
+                     updated_at=CollectiveResult.updated_at))
+            if claimed.rowcount == 0:
+                if await get_child(db, model, sid) is None:
+                    raise LookupError('Collective result not found')
+                return False
+        if model is ReviewBatch:
+            claimed = await db.execute(sql_update(ReviewBatch).where(
+                ReviewBatch.session_id == sid, ReviewBatch.reviewer_slot == slot,
+                ReviewBatch.completed_at.is_(None),
+            ).values(status=ReviewBatch.status))
+            if claimed.rowcount == 0:
+                await get_child(db, model, sid, slot, target)
+                return False
         row = await get_child(db, model, sid, slot, target)
         for name, value in values.items():
             setattr(row, name, value)
@@ -46,6 +73,7 @@ async def update(sessions, model, sid, slot=None, target=None, usage=None, **val
             with db.no_autoflush:
                 await _save_usage(db, sid, slot, usage)
         await db.commit()
+        return True
 
 
 async def _save_usage(db, sid, slot, usage):
@@ -66,6 +94,46 @@ async def save_review(sessions, sid, review):
     values['recommendations'] = json.dumps(values['recommendations'], ensure_ascii=False)
     await update(sessions, PeerReview, sid, review.reviewer, review.target,
                  status='pending', score=review.score, **values)
+
+
+async def save_review_package(sessions, sid, reviewer, valid, invalid, result, settings):
+    """Commit one running batch and its reviews atomically; ignore any replay.
+
+    The conditional UPDATE is the first SQL statement so concurrent callbacks
+    serialize on SQLite's writer lock and only one can claim this batch.
+    """
+    from .collective_reconcile import reconcile
+
+    async with sessions() as db:
+        async with db.begin():
+            claimed = await db.execute(sql_update(ReviewBatch).where(
+                ReviewBatch.session_id == sid, ReviewBatch.reviewer_slot == reviewer,
+                ReviewBatch.status == 'running', ReviewBatch.completed_at.is_(None),
+            ).values(status='invalid' if invalid else 'succeeded', completed_at=utcnow(),
+                     error_code='invalid_response' if invalid else None, **metadata(result)))
+            if claimed.rowcount != 1:
+                return False
+            targets = set(invalid)
+            for review in valid:
+                if review.reviewer != reviewer or review.target in targets:
+                    raise ValueError('invalid or duplicate review package target')
+                targets.add(review.target)
+                row = await get_child(db, PeerReview, sid, reviewer, review.target)
+                values = review.model_dump(exclude={'reviewer', 'target'})
+                values['errors'] = json.dumps(values['errors'], ensure_ascii=False)
+                values['recommendations'] = json.dumps(values['recommendations'], ensure_ascii=False)
+                for name, value in values.items():
+                    setattr(row, name, value)
+                row.score, row.status = review.score, 'pending'
+            for target in invalid:
+                row = await get_child(db, PeerReview, sid, reviewer, target)
+                row.status, row.rationale = 'invalid', 'invalid_response'
+                row.score = None
+                row.correctness = row.reasoning = row.completeness = row.instruction_adherence = None
+                row.errors = row.recommendations = None
+            await db.flush()
+            await reconcile(db, sid, settings)
+        return True
 
 
 async def reconcile_reviews(sessions, sid, settings):

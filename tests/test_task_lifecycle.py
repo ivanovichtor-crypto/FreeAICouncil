@@ -214,3 +214,34 @@ async def test_expired_budget_does_not_start_ai(council):
     assert not orch.ai.calls
     assert judge.completed_at is not None
     assert_terminal(orch, row, experts, judge)
+
+
+@pytest.mark.asyncio
+async def test_await_owned_drains_after_repeated_cancellation():
+    started, release, heartbeat = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def owned():
+        started.set()
+        await release.wait()
+
+    async def beat():
+        # Five yields are enough to prove the drain loop is not a tight spin.
+        for _ in range(5):
+            await asyncio.sleep(0)
+        heartbeat.set()
+
+    owned_task = asyncio.create_task(owned(), name="owned-test")
+    drain = asyncio.create_task(Orchestrator._await_owned(owned_task), name="drain-test")
+    await started.wait()
+    beat_task = asyncio.create_task(beat(), name="beat-test")
+    for _ in range(3):
+        drain.cancel()
+        await asyncio.sleep(0)
+    async with asyncio.timeout(1):
+        await heartbeat.wait()
+    assert not drain.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await drain
+    assert owned_task.done() and not owned_task.cancelled()
+    await asyncio.gather(beat_task, return_exceptions=True)

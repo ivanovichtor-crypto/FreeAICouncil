@@ -6,6 +6,9 @@ Evidence for context limits and estimation must be supplied by the integrator;
 unknown capacity is rejected, never treated as unlimited.
 """
 import asyncio
+import sys
+
+import anyio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Callable
@@ -172,13 +175,20 @@ class TokenBudgetManager:
         try:
             yield reservation
         finally:
-            cleanup = asyncio.create_task(self._finalize(reservation))
-            cancelled = False
-            while not cleanup.done():
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    cancelled = True
-            cleanup.result()
-            if cancelled:
-                raise asyncio.CancelledError
+            # AnyIO level cancellation re-cancels each await until the scope
+            # exits; shield this cleanup scope as well as the owned asyncio task.
+            with anyio.CancelScope(shield=True):
+                cleanup = asyncio.create_task(self._finalize(reservation))
+                cancellation = None
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError as exc:
+                        cancellation = exc
+                cleanup.result()
+                if cancellation is not None:
+                    raise cancellation
+            # Deliver an enclosing AnyIO cancellation that arrived while cleanup
+            # was shielded, without masking an exception already in flight.
+            if sys.exc_info()[0] is None:
+                await anyio.lowlevel.checkpoint_if_cancelled()
