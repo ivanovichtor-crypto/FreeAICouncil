@@ -70,9 +70,14 @@ class AIError(Exception):
         self,
         code="provider_error",
         message="AI provider request failed",
+        *,
+        dispatched=None,
     ):
         self.code = code
         self.message = message
+        # None is unknown and therefore charged conservatively. False is set
+        # only for failures proven to occur before the provider request begins.
+        self.dispatched = dispatched
         super().__init__(message)
 
 
@@ -202,28 +207,51 @@ class FreeLMClient:
         prompt,
         max_tokens,
     ):
-        from freelm import AsyncFreeLLM
+        dispatched = False
+        try:
+            from freelm import AsyncFreeLLM
 
-        provider = self._make_provider(route, settings)
+            provider = self._make_provider(route, settings)
 
-        client = AsyncFreeLLM(
-            [provider],
-            strategy="priority",
-            hedge=False,
-            max_attempts=1,
-            timeout=60,
-        )
-
-        async with client:
-            response = await client.chat(
-                [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": prompt},
-                ],
-                model=route.model,
-                max_tokens=max_tokens,
-                temperature=0.2,
+            client = AsyncFreeLLM(
+                [provider],
+                strategy="priority",
+                hedge=False,
+                max_attempts=1,
+                timeout=60,
             )
+
+            async with client:
+                # Everything before chat() is local provider/client setup. Only
+                # the request itself may have consumed provider-side tokens.
+                dispatched = True
+                response = await client.chat(
+                    [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": prompt},
+                    ],
+                    model=route.model,
+                    max_tokens=max_tokens,
+                    temperature=0.2,
+                )
+        except asyncio.CancelledError as exc:
+            # Preserve the exact cancellation. Only a cancellation proven to
+            # happen before chat() may release the budget reservation.
+            if not dispatched:
+                exc._budget_pre_dispatch = True
+            raise
+        except Exception as exc:
+            if not dispatched:
+                if isinstance(exc, AIError):
+                    if exc.dispatched is None:
+                        exc.dispatched = False
+                    raise
+                raise AIError(
+                    self._classify_error(exc),
+                    "AI provider request failed",
+                    dispatched=False,
+                ) from exc
+            raise
 
         answer = (response.text or "").strip()
 

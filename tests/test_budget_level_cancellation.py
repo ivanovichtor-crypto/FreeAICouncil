@@ -60,6 +60,120 @@ async def test_cleanup_under_level_cancellation_waits_without_spinning(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_scope_cancelled_during_cleanup_wins_over_body_error():
+    manager = TokenBudgetManager(1000, dict.fromkeys(('generation', 'peer_review', 'synthesis'), 1000), 0, safety_margin=0)
+    capability = ModelCapabilities(canonical_model_id='fixture', context_window=1000,
+                                   max_output_tokens=500, source='test fixture')
+    cleaning, release = asyncio.Event(), asyncio.Event()
+    original_finalize = manager._finalize
+    state = {}
+
+    async def finalize(reservation):
+        cleaning.set()
+        await release.wait()
+        await original_finalize(reservation)
+
+    manager._finalize = finalize
+
+    async def work():
+        with anyio.CancelScope() as scope:
+            state['scope'] = scope
+            async with manager.attempt('generation', InputEstimate(50, 'fixture'), 50, capability) as reservation:
+                await manager.mark_sent(reservation)
+                raise RuntimeError('body failure')
+        state['caught'] = scope.cancelled_caught
+
+    task = asyncio.create_task(work())
+    try:
+        await cleaning.wait()
+        state['scope'].cancel()
+        release.set()
+        await task
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert state['caught']
+    snapshot = await manager.snapshot()
+    assert snapshot['spent']['generation'] == 100
+    assert snapshot['committed'] == snapshot['spent']
+
+
+@pytest.mark.asyncio
+async def test_cleanup_error_does_not_mask_cancellation():
+    manager = TokenBudgetManager(1000, dict.fromkeys(('generation', 'peer_review', 'synthesis'), 1000), 0, safety_margin=0)
+    capability = ModelCapabilities(canonical_model_id='fixture', context_window=1000,
+                                   max_output_tokens=500, source='test fixture')
+    entered = asyncio.Event()
+
+    async def fail(_reservation):
+        raise RuntimeError('cleanup-failed')
+
+    manager._finalize = fail
+
+    async def work():
+        async with manager.attempt('generation', InputEstimate(50, 'fixture'), 50, capability) as reservation:
+            await manager.mark_sent(reservation)
+            entered.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(work())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    snapshot = await manager.snapshot()
+    assert snapshot['spent']['generation'] == 100
+    assert snapshot['committed'] == snapshot['spent']
+
+
+@pytest.mark.asyncio
+async def test_scope_cancelled_during_cleanup_preserves_body_error_context():
+    manager = TokenBudgetManager(1000, dict.fromkeys(('generation', 'peer_review', 'synthesis'), 1000), 0, safety_margin=0)
+    capability = ModelCapabilities(canonical_model_id='fixture', context_window=1000,
+                                   max_output_tokens=500, source='test fixture')
+    cleaning, release = asyncio.Event(), asyncio.Event()
+    original_finalize = manager._finalize
+    state = {}
+
+    async def finalize(reservation):
+        cleaning.set()
+        await release.wait()
+        await original_finalize(reservation)
+
+    manager._finalize = finalize
+
+    async def work():
+        with anyio.CancelScope() as scope:
+            state['scope'] = scope
+            try:
+                async with manager.attempt('generation', InputEstimate(50, 'fixture'), 50, capability) as reservation:
+                    await manager.mark_sent(reservation)
+                    raise RuntimeError('body failure')
+            except asyncio.CancelledError as exc:
+                state['context'] = exc.__context__
+                state['suppress_context'] = exc.__suppress_context__
+                raise
+        state['caught'] = scope.cancelled_caught
+
+    task = asyncio.create_task(work())
+    try:
+        await cleaning.wait()
+        state['scope'].cancel()
+        release.set()
+        await task
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+    assert state['caught']
+    assert isinstance(state['context'], RuntimeError)
+    assert state['context'].args == ('body failure',)
+    assert not state['suppress_context']
+    snapshot = await manager.snapshot()
+    assert snapshot['spent']['generation'] == 100
+    assert snapshot['committed'] == snapshot['spent']
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('sent', [False, True])
 async def test_scope_cancelled_during_cleanup_is_not_lost(sent):
     manager = TokenBudgetManager(1000, dict.fromkeys(('generation', 'peer_review', 'synthesis'), 1000), 0, safety_margin=0)
