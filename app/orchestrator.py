@@ -86,6 +86,30 @@ class Orchestrator:
 
         await self._await_owned(asyncio.create_task(bounded(), name=name))
 
+    async def _recover_persisted_answer(self, sid, slot):
+        """Read a committed answer back through a fresh session.
+
+        A timeout or close error leaves the save session in an unknown state
+        even though SQLite may already contain the committed answer.  Verify
+        the durable row instead of trusting that session; any verification
+        error means the commit is not confirmed.
+        """
+        from .reviews import ModelIdentity
+        try:
+            async with self.sessions() as db:
+                row = (await db.execute(select(ExpertResponse).where(
+                    ExpertResponse.session_id == sid,
+                    ExpertResponse.expert_slot == slot,
+                ))).scalar_one_or_none()
+                if row is None or row.status != 'succeeded' or not (row.text or '').strip():
+                    return None
+                model_identity = (ModelIdentity(row.canonical_model_id, row.identity_source)
+                                  if row.identity_confirmed else ModelIdentity())
+                return row.text.strip(), model_identity
+        except Exception:
+            log.exception('durable answer verification failed session=%s slot=%s', sid, slot)
+            return None
+
     finalization_timeout = 10.0
     finalization_attempts = 4
     finalization_retry_delay = 0.25
@@ -222,7 +246,17 @@ class Orchestrator:
                             if not saved:
                                 raise RuntimeError('Participant answer already persisted')
                             answers[slot.name], identities[slot.name] = result.text.strip(), identity(result)
-                        await self._persist_answer(save, f'{sid}-{slot.name}-save')
+                        try:
+                            await self._persist_answer(save, f'{sid}-{slot.name}-save')
+                        except Exception:
+                            # COMMIT may have succeeded before a timeout/close error.
+                            # Recover only a confirmed durable answer; otherwise keep
+                            # the existing failure path and never repeat the AI call.
+                            recovered = await self._recover_persisted_answer(sid, slot.name)
+                            if recovered is None:
+                                raise
+                            if slot.name not in answers:
+                                answers[slot.name], identities[slot.name] = recovered
                     await dispatch.generate(routes, 'generation', system, question,
                                             self.s.generation_output_tokens, on_received=received)
             except asyncio.CancelledError:

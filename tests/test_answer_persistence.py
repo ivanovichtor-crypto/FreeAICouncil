@@ -1,12 +1,15 @@
 import asyncio
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.collective_db import CollectiveResult
+from app.collective_db import CollectiveResult, PeerReview, ReviewBatch
+from app.collective_store import update
 from app.db import ExpertResponse
 from app.peer_review import SYNTHESIS_SYSTEM
+from app.reviews import ModelIdentity
 from test_reliability import council, snapshot, assert_terminal
 
 
@@ -217,3 +220,239 @@ async def test_answer_persistence_timeout_is_drained(council, monkeypatch, phase
         assert (await db.execute(text('PRAGMA integrity_check'))).scalar_one() == 'ok'
         await db.execute(text('UPDATE council_sessions SET question = question WHERE id = :sid'), {'sid': sid})
         await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_committed_answer_recovered_after_close_timeout(council, monkeypatch):
+    orch, sid = council
+    orch.ai.mode = 'success'
+    orch.s.council_budget = 60
+    orch.persistence_timeout = 60
+    real_timeout = asyncio.timeout
+    timer = None
+    committed, release = asyncio.Event(), asyncio.Event()
+    target_db = None
+    expected = f'{sid}-groq_expert-save'
+    original_commit, original_close = AsyncSession.commit, AsyncSession.close
+
+    class ControlledTimeout:
+        async def __aenter__(self):
+            nonlocal timer
+            timer = real_timeout(None)
+            await timer.__aenter__()
+            return self
+
+        async def __aexit__(self, *args):
+            return await timer.__aexit__(*args)
+
+    def timeout(delay):
+        task = asyncio.current_task()
+        return ControlledTimeout() if task and task.get_name() == expected and delay == 60 else real_timeout(delay)
+
+    async def commit(db):
+        nonlocal target_db
+        target = any(isinstance(row, ExpertResponse) and row.expert_slot == 'groq_expert'
+                     and row.status == 'succeeded' for row in db.dirty)
+        await original_commit(db)
+        if target:
+            target_db = db
+            committed.set()
+
+    async def close(db):
+        if db is target_db:
+            await release.wait()
+        await original_close(db)
+
+    monkeypatch.setattr(asyncio, 'timeout', timeout)
+    monkeypatch.setattr(AsyncSession, 'commit', commit)
+    monkeypatch.setattr(AsyncSession, 'close', close)
+    task = asyncio.create_task(orch.run(sid))
+    try:
+        async with real_timeout(30):
+            await committed.wait()
+            # The answer is durable while the save session is still closing.
+            async with orch.sessions() as db:
+                durable = (await db.execute(select(ExpertResponse).where(
+                    ExpertResponse.session_id == sid,
+                    ExpertResponse.expert_slot == 'groq_expert'))).scalar_one()
+                assert (durable.status, durable.text) == ('succeeded', 'saved-groq')
+            assert target_db is not None and not task.done() and timer is not None
+            timer.reschedule(asyncio.get_running_loop().time())
+            tick = asyncio.get_running_loop().create_future()
+            asyncio.get_running_loop().call_later(0, tick.set_result, None)
+            await tick
+            release.set()
+            await task
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    row, experts, result = await snapshot(orch, sid)
+    assert row.status == 'completed' and row.error_code is None
+    assert all(e.status == 'succeeded' and e.text for e in experts)
+    assert result.synthesis_status == 'succeeded' and result.final_text == 'corrected code'
+    assert result.winner_slot == 'groq_expert'
+    assert [call[3] for call in orch.ai.calls].count('generation') == 4
+    assert [call[3] for call in orch.ai.calls].count('peer_review') == 4
+    assert [call[3] for call in orch.ai.calls].count('synthesis') == 1
+    assert len(orch.ai.calls) == 9
+    async with orch.sessions() as db:
+        batches = list((await db.scalars(select(ReviewBatch).where(
+            ReviewBatch.session_id == sid))).all())
+        reviews = list((await db.scalars(select(PeerReview).where(
+            PeerReview.session_id == sid))).all())
+        answer = (await db.execute(select(ExpertResponse).where(
+            ExpertResponse.session_id == sid,
+            ExpertResponse.expert_slot == 'groq_expert'))).scalar_one()
+    assert all(b.status == 'succeeded' for b in batches)
+    assert len(reviews) == 12 and all(r.status == 'succeeded' for r in reviews)
+    assert (answer.actual_provider, answer.actual_model) == ('groq', 'openai/gpt-oss-20b')
+    assert answer.identity_confirmed and answer.canonical_model_id and answer.identity_source
+
+
+@pytest.mark.asyncio
+async def test_committed_answer_recovered_after_close_error(council, monkeypatch):
+    orch, sid = council
+    orch.ai.mode = 'success'
+    orch.s.council_budget = 60
+    committed = asyncio.Event()
+    target_db = None
+    injected = False
+    original_commit, original_close = AsyncSession.commit, AsyncSession.close
+
+    async def commit(db):
+        nonlocal target_db
+        target = any(isinstance(row, ExpertResponse) and row.expert_slot == 'groq_expert'
+                     and row.status == 'succeeded' for row in db.dirty)
+        await original_commit(db)
+        if target:
+            target_db = db
+            committed.set()
+
+    async def close(db):
+        nonlocal injected
+        if db is target_db:
+            injected = True
+            raise RuntimeError('injected close failure')
+        await original_close(db)
+
+    monkeypatch.setattr(AsyncSession, 'commit', commit)
+    monkeypatch.setattr(AsyncSession, 'close', close)
+    task = asyncio.create_task(orch.run(sid))
+    try:
+        async with asyncio.timeout(30):
+            await committed.wait()
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    row, experts, result = await snapshot(orch, sid)
+    assert injected
+    assert row.status == 'completed' and row.error_code is None
+    assert all(e.status == 'succeeded' and e.text for e in experts)
+    assert result.synthesis_status == 'succeeded' and result.final_text == 'corrected code'
+    assert result.winner_slot == 'groq_expert'
+    assert [call[3] for call in orch.ai.calls].count('generation') == 4
+    assert [call[3] for call in orch.ai.calls].count('peer_review') == 4
+    assert [call[3] for call in orch.ai.calls].count('synthesis') == 1
+    assert len(orch.ai.calls) == 9
+    async with orch.sessions() as db:
+        batches = list((await db.scalars(select(ReviewBatch).where(
+            ReviewBatch.session_id == sid))).all())
+        reviews = list((await db.scalars(select(PeerReview).where(
+            PeerReview.session_id == sid))).all())
+    assert all(b.status == 'succeeded' for b in batches)
+    assert len(reviews) == 12 and all(r.status == 'succeeded' for r in reviews)
+
+
+@pytest.mark.asyncio
+async def test_uncommitted_answer_is_not_recovered(council, monkeypatch):
+    orch, sid = council
+    orch.ai.mode = 'success'
+    orch.s.council_budget = 60
+    injected = False
+    others_saved = asyncio.Event()
+    saved_slots = set()
+    original_commit = AsyncSession.commit
+    original_generate = orch.ai.generate
+
+    async def commit(db):
+        nonlocal injected
+        succeeded = [row for row in db.dirty
+                     if isinstance(row, ExpertResponse) and row.status == 'succeeded']
+        target = any(row.expert_slot == 'groq_expert' for row in succeeded)
+        if target and not injected:
+            injected = True
+            raise OperationalError('test', {}, Exception('injected commit failure'))
+        await original_commit(db)
+        saved_slots.update(row.expert_slot for row in succeeded)
+        if len(saved_slots) == 3:
+            others_saved.set()
+
+    async def generate(routes, settings, system, prompt, max_tokens):
+        if (routes[0].provider == 'groq'
+                and max_tokens == settings.generation_output_tokens):
+            await others_saved.wait()
+        return await original_generate(routes, settings, system, prompt, max_tokens)
+
+    monkeypatch.setattr(AsyncSession, 'commit', commit)
+    monkeypatch.setattr(orch.ai, 'generate', generate)
+    async with asyncio.timeout(30):
+        await orch.run(sid)
+
+    row, experts, result = await snapshot(orch, sid)
+    answer = next(e for e in experts if e.expert_slot == 'groq_expert')
+    assert injected
+    assert row.status == 'partial' and row.error_code == 'internal_error'
+    assert answer.status == 'failed' and answer.text is None
+    generation_calls = [call for call in orch.ai.calls if call[3] == 'generation']
+    assert len(generation_calls) == 4
+    assert not [call for call in orch.ai.calls if call[3] in {'peer_review', 'synthesis'}]
+    assert await orch._recover_persisted_answer(sid, 'groq_expert') is None
+
+
+@pytest.mark.asyncio
+async def test_durable_answer_recovery_is_idempotent(council):
+    orch, sid = council
+    slot = 'groq_expert'
+    assert await update(orch.sessions, ExpertResponse, sid, slot, status='succeeded',
+                        text='first', actual_provider='actual', actual_model='model',
+                        canonical_model_id='fixture-groq', identity_source='fixture',
+                        identity_confirmed=True)
+    first = await orch._recover_persisted_answer(sid, slot)
+    second = await orch._recover_persisted_answer(sid, slot)
+    assert first == second == ('first', ModelIdentity('fixture-groq', 'fixture'))
+    assert not await update(orch.sessions, ExpertResponse, sid, slot, status='succeeded',
+                            text='replacement', actual_provider='other', actual_model='other',
+                            canonical_model_id='other', identity_source='other',
+                            identity_confirmed=True)
+    third = await orch._recover_persisted_answer(sid, slot)
+    assert third == first
+    async with orch.sessions() as db:
+        rows = list((await db.scalars(select(ExpertResponse).where(
+            ExpertResponse.session_id == sid,
+            ExpertResponse.expert_slot == slot))).all())
+        assert len(rows) == 1
+        assert (rows[0].text, rows[0].actual_provider, rows[0].actual_model) == (
+            'first', 'actual', 'model')
+    assert not orch.ai.calls
+
+
+@pytest.mark.asyncio
+async def test_durable_answer_verification_error_is_not_confirmed(council, monkeypatch):
+    orch, sid = council
+    slot = 'groq_expert'
+    assert await update(orch.sessions, ExpertResponse, sid, slot, status='succeeded',
+                        text='first', actual_provider='actual', actual_model='model',
+                        canonical_model_id='fixture-groq', identity_source='fixture',
+                        identity_confirmed=True)
+
+    def broken_sessions():
+        raise OperationalError('test', {}, Exception('verification unavailable'))
+
+    monkeypatch.setattr(orch, 'sessions', broken_sessions)
+    assert await orch._recover_persisted_answer(sid, slot) is None
