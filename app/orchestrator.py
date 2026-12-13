@@ -110,6 +110,77 @@ class Orchestrator:
             log.exception('durable answer verification failed session=%s slot=%s', sid, slot)
             return None
 
+    async def _recover_persisted_review(self, sid, reviewer, valid, invalid, evidence):
+        """Confirm a committed review package and merge its durable evidence.
+
+        A close error can occur after the package transaction commits.  Read
+        the batch and every expected review through a fresh session, rebuild
+        the evidence from SQLite, and append only pairs that are absent from
+        the local list.  The review response is never assumed to be persisted:
+        every expected valid and invalid target must be present with the state
+        written by the package transaction.
+        """
+        import json
+        from .collective_db import PeerReview, ReviewBatch
+        from .reviews import ModelIdentity, Review, ReviewEvidence
+        expected_status = 'invalid' if invalid else 'succeeded'
+        try:
+            async with self.sessions() as db:
+                batch = (await db.execute(select(ReviewBatch).where(
+                    ReviewBatch.session_id == sid,
+                    ReviewBatch.reviewer_slot == reviewer,
+                ))).scalar_one_or_none()
+                if (batch is None or batch.completed_at is None
+                        or batch.status != expected_status):
+                    return False
+                rows = list((await db.scalars(select(PeerReview).where(
+                    PeerReview.session_id == sid,
+                    PeerReview.reviewer_slot == reviewer,
+                ))).all())
+                by_target = {row.target_slot: row for row in rows}
+                model_identity = (ModelIdentity(batch.canonical_model_id, batch.identity_source)
+                                  if batch.identity_confirmed else ModelIdentity())
+                recovered = []
+                for item in valid:
+                    row = by_target.get(item.target)
+                    if (row is None or row.status not in {'succeeded', 'invalid'}
+                            or row.score is None
+                            or (row.status == 'invalid'
+                                and (not (row.rationale or '').strip()
+                                     or row.rationale == 'invalid_response'))):
+                        return False
+                    recovered.append(ReviewEvidence(
+                        Review.model_validate_json(json.dumps(dict(
+                            reviewer=row.reviewer_slot,
+                            target=row.target_slot,
+                            correctness=row.correctness,
+                            reasoning=row.reasoning,
+                            completeness=row.completeness,
+                            instruction_adherence=row.instruction_adherence,
+                            rationale=row.rationale,
+                            errors=json.loads(row.errors or '[]'),
+                            recommendations=json.loads(row.recommendations or '[]'),
+                        ))),
+                        model_identity,
+                    ))
+                for target in invalid:
+                    row = by_target.get(target)
+                    if (row is None or row.status != 'invalid'
+                            or row.rationale != 'invalid_response'
+                            or row.score is not None):
+                        return False
+        except Exception:
+            log.exception('durable review verification failed session=%s slot=%s', sid, reviewer)
+            return False
+
+        known = {(item.review.reviewer, item.review.target) for item in evidence}
+        for item in recovered:
+            pair = (item.review.reviewer, item.review.target)
+            if pair not in known:
+                evidence.append(item)
+                known.add(pair)
+        return True
+
     finalization_timeout = 10.0
     finalization_attempts = 4
     finalization_retry_delay = 0.25
@@ -290,7 +361,18 @@ class Orchestrator:
                         if saved:
                             saved_batches.add(slot.name)
                             evidence.extend(ReviewEvidence(item, identity(result)) for item in valid)
-                    await self._persist_answer(save, f'{sid}-{slot.name}-review-save')
+                    try:
+                        await self._persist_answer(save, f'{sid}-{slot.name}-review-save')
+                    except Exception:
+                        # COMMIT may have succeeded before a timeout/close error.
+                        # Recover only the durable package and merge actual saved
+                        # reviews; otherwise keep the existing failure path and
+                        # never repeat the AI call.
+                        recovered = await self._recover_persisted_review(
+                            sid, slot.name, valid, invalid, evidence)
+                        if not recovered:
+                            raise
+                        saved_batches.add(slot.name)
                 async with asyncio.timeout(self.s.expert_budget):
                     await dispatch.generate(self.s.available_routes(slot), 'peer_review',
                                             REVIEW_SYSTEM, prompt, self.s.review_output_tokens, on_received=received)

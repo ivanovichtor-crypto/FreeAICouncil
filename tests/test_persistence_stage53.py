@@ -229,6 +229,596 @@ async def test_one_review_storage_failure_does_not_cancel_other_packages(council
         assert all(r.score is None for r in reviews if r.reviewer_slot == first)
 
 
+def instrument_review_save(monkeypatch, reviewer):
+    import contextvars
+    import app.collective_store as store
+
+    marker = contextvars.ContextVar('review_save_target', default=False)
+    captured = {}
+    original = store.save_review_package
+
+    async def save(sessions, sid, name, valid, invalid, result, settings):
+        if name != reviewer:
+            return await original(sessions, sid, name, valid, invalid, result, settings)
+        captured['valid'] = list(valid)
+        captured['invalid'] = set(invalid)
+        token = marker.set(True)
+        try:
+            return await original(sessions, sid, name, valid, invalid, result, settings)
+        finally:
+            marker.reset(token)
+
+    monkeypatch.setattr(store, 'save_review_package', save)
+    return marker, captured
+
+
+def limit_review_response(monkeypatch, orch, provider, keep):
+    from dataclasses import replace
+    from app.peer_review import REVIEW_SYSTEM
+
+    original = orch.ai.generate
+
+    async def generate(routes, settings, system, prompt, max_tokens):
+        result = await original(routes, settings, system, prompt, max_tokens)
+        if system == REVIEW_SYSTEM and routes[0].provider == provider:
+            objects = json.loads(result.text)
+            return replace(result, text=json.dumps(objects[:keep], ensure_ascii=False))
+        return result
+
+    monkeypatch.setattr(orch.ai, 'generate', generate)
+
+
+def synthesis_reviews(orch):
+    calls = [call for call in orch.ai.calls if call[3] == 'synthesis']
+    assert len(calls) == 1
+    return json.loads(calls[0][2])['reviews']
+
+
+def expected_review_pairs(orch, reviewers=None):
+    names = [slot.name for slot in orch.s.collective_participants]
+    reviewers = names if reviewers is None else reviewers
+    return {(reviewer, target) for reviewer in reviewers for target in names if reviewer != target}
+
+
+async def save_durable_review_package(orch, sid, reviewer='groq_expert',
+                                      invalid_targets=(), canonical_id='fixture-reviewer'):
+    from app.ai import AIResult
+    from app.collective_db import ReviewBatch
+    from app.collective_store import save_review_package
+    from app.reviews import Review
+
+    names = [slot.name for slot in orch.s.collective_participants]
+    for slot in names:
+        async with orch.sessions() as db:
+            answer = await get_child(db, ExpertResponse, sid, slot)
+        if answer.status != 'succeeded':
+            assert await update(orch.sessions, ExpertResponse, sid, slot,
+                                status='succeeded', text=f'answer-{slot}',
+                                actual_provider='fixture', actual_model=f'model-{slot}',
+                                canonical_model_id=f'fixture-{slot}',
+                                identity_source='fixture', identity_confirmed=True)
+    assert await update(orch.sessions, ReviewBatch, sid, reviewer, status='running')
+    invalid = set(invalid_targets)
+    valid = [Review(reviewer=reviewer, target=target, correctness=80, reasoning=80,
+                    completeness=80, instruction_adherence=80, rationale='evidence')
+             for target in names if target != reviewer and target not in invalid]
+    result = AIResult('review', 'fixture', 'review-model',
+                      actual_provider='fixture', actual_model='review-model',
+                      canonical_model_id=canonical_id,
+                      identity_source='fixture', identity_confirmed=True)
+    assert await save_review_package(orch.sessions, sid, reviewer, valid, invalid, result, orch.s)
+    return valid, result
+
+
+@pytest.mark.asyncio
+async def test_review_evidence_recovered_after_close_error(council, monkeypatch):
+    from sqlalchemy import select
+    from app.collective_db import PeerReview, ReviewBatch
+
+    orch, sid = council
+    orch.ai.mode = 'success'
+    orch.s.council_budget = 60
+    marker, captured = instrument_review_save(monkeypatch, 'groq_expert')
+    original_close = AsyncSession.close
+    injected = False
+
+    async def close(db):
+        nonlocal injected
+        if not injected and marker.get():
+            injected = True
+            await original_close(db)
+            raise RuntimeError('injected review close failure')
+        await original_close(db)
+
+    monkeypatch.setattr(AsyncSession, 'close', close)
+    await orch.run(sid)
+    assert injected and len(captured['valid']) == 3
+    row, experts, result = await snapshot(orch, sid)
+    assert row.status == result.status == 'completed'
+    assert result.synthesis_status == 'succeeded' and result.final_text == 'corrected code'
+    assert all(expert.status == 'succeeded' for expert in experts)
+    async with orch.sessions() as db:
+        batches = list((await db.scalars(
+            select(ReviewBatch).where(ReviewBatch.session_id == sid))).all())
+        rows = list((await db.scalars(
+            select(PeerReview).where(PeerReview.session_id == sid))).all())
+    assert len(batches) == 4 and all(
+        batch.status == 'succeeded' and batch.error_code is None for batch in batches)
+    assert len(rows) == 12 and all(
+        review.status == 'succeeded' and review.score is not None for review in rows)
+    reviews = synthesis_reviews(orch)
+    pairs = [(item['reviewer'], item['target']) for item in reviews]
+    assert len(pairs) == len(set(pairs)) == 12
+    assert set(pairs) == expected_review_pairs(orch)
+    assert [call[3] for call in orch.ai.calls].count('generation') == 4
+    assert [call[3] for call in orch.ai.calls].count('peer_review') == 4
+    assert [call[3] for call in orch.ai.calls].count('synthesis') == 1
+    assert len(orch.ai.calls) == 9
+
+
+@pytest.mark.asyncio
+async def test_review_evidence_recovered_after_close_timeout(council, monkeypatch):
+    from sqlalchemy import select
+    from app.collective_db import PeerReview, ReviewBatch
+
+    orch, sid = council
+    orch.ai.mode = 'success'
+    orch.s.council_budget = 60
+    orch.persistence_timeout = 60
+    marker, captured = instrument_review_save(monkeypatch, 'groq_expert')
+    original_close = AsyncSession.close
+    committed, release = asyncio.Event(), asyncio.Event()
+    target_seen = False
+
+    async def close(db):
+        nonlocal target_seen
+        if not target_seen and marker.get():
+            target_seen = True
+            committed.set()
+            await release.wait()
+        await original_close(db)
+
+    monkeypatch.setattr(AsyncSession, 'close', close)
+    real_timeout = asyncio.timeout
+    timer = None
+
+    class ControlledTimeout:
+        async def __aenter__(self):
+            nonlocal timer
+            timer = real_timeout(None)
+            await timer.__aenter__()
+            return self
+
+        async def __aexit__(self, *args):
+            return await timer.__aexit__(*args)
+
+    def timeout(delay):
+        current = asyncio.current_task()
+        if (delay == 60 and current is not None
+                and current.get_name() == f'{sid}-groq_expert-review-save'):
+            return ControlledTimeout()
+        return real_timeout(delay)
+
+    monkeypatch.setattr(asyncio, 'timeout', timeout)
+    task = asyncio.create_task(orch.run(sid))
+    try:
+        async with real_timeout(30):
+            await committed.wait()
+            async with orch.sessions() as db:
+                batch = (await db.execute(select(ReviewBatch).where(
+                    ReviewBatch.session_id == sid,
+                    ReviewBatch.reviewer_slot == 'groq_expert'))).scalar_one()
+                package = list((await db.scalars(select(PeerReview).where(
+                    PeerReview.session_id == sid,
+                    PeerReview.reviewer_slot == 'groq_expert'))).all())
+            assert batch.status == 'succeeded' and batch.completed_at is not None
+            assert len(package) == 3 and all(
+                review.status == 'succeeded' and review.score is not None for review in package)
+            assert timer is not None
+            timer.reschedule(asyncio.get_running_loop().time())
+            tick = asyncio.get_running_loop().create_future()
+            asyncio.get_running_loop().call_later(0, tick.set_result, None)
+            await tick
+            release.set()
+            await task
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert target_seen and len(captured['valid']) == 3
+    row, experts, result = await snapshot(orch, sid)
+    assert row.status == result.status == 'completed'
+    assert result.synthesis_status == 'succeeded' and result.final_text == 'corrected code'
+    assert all(expert.status == 'succeeded' for expert in experts)
+    async with orch.sessions() as db:
+        batches = list((await db.scalars(
+            select(ReviewBatch).where(ReviewBatch.session_id == sid))).all())
+        rows = list((await db.scalars(
+            select(PeerReview).where(PeerReview.session_id == sid))).all())
+    assert len(batches) == 4 and all(
+        batch.status == 'succeeded' and batch.error_code is None for batch in batches)
+    assert len(rows) == 12 and all(
+        review.status == 'succeeded' and review.score is not None for review in rows)
+    reviews = synthesis_reviews(orch)
+    pairs = [(item['reviewer'], item['target']) for item in reviews]
+    assert len(pairs) == len(set(pairs)) == 12
+    assert set(pairs) == expected_review_pairs(orch)
+    assert len(orch.ai.calls) == 9
+
+
+@pytest.mark.asyncio
+async def test_uncommitted_review_package_is_not_recovered(council, monkeypatch):
+    from sqlalchemy import select
+    from app.collective_db import PeerReview, ReviewBatch
+    import app.collective_store as store
+
+    orch, sid = council
+    orch.ai.mode = 'success'
+    orch.s.council_budget = 60
+    failed_reviewer = 'cloudflare_expert'
+    original = store.save_review_package
+    failed = False
+    captured = {}
+
+    async def save(sessions, sid, reviewer, valid, invalid, result, settings):
+        nonlocal failed
+        if reviewer == failed_reviewer and not failed:
+            failed = True
+            captured['valid'] = list(valid)
+            raise OperationalError('test', {}, Exception('injected pre-commit failure'))
+        return await original(sessions, sid, reviewer, valid, invalid, result, settings)
+
+    monkeypatch.setattr(store, 'save_review_package', save)
+    await orch.run(sid)
+    assert failed and len(captured['valid']) == 3
+    row, experts, result = await snapshot(orch, sid)
+    assert row.status == result.status == 'partial'
+    assert result.synthesis_status == 'succeeded' and result.final_text == 'corrected code'
+    assert all(expert.status == 'succeeded' for expert in experts)
+    async with orch.sessions() as db:
+        batches = list((await db.scalars(
+            select(ReviewBatch).where(ReviewBatch.session_id == sid))).all())
+        rows = list((await db.scalars(
+            select(PeerReview).where(PeerReview.session_id == sid))).all())
+    failed_batch = next(batch for batch in batches if batch.reviewer_slot == failed_reviewer)
+    assert failed_batch.status == 'failed' and failed_batch.error_code == 'storage_error'
+    assert sum(batch.status == 'succeeded' for batch in batches) == 3
+    assert all(review.status != 'succeeded' for review in rows
+               if review.reviewer_slot == failed_reviewer)
+    reviewers = [slot.name for slot in orch.s.collective_participants
+                 if slot.name != failed_reviewer]
+    reviews = synthesis_reviews(orch)
+    pairs = [(item['reviewer'], item['target']) for item in reviews]
+    assert len(pairs) == len(set(pairs)) == 9
+    assert set(pairs) == expected_review_pairs(orch, reviewers)
+    assert all(item['reviewer'] != failed_reviewer for item in reviews)
+    assert [call[3] for call in orch.ai.calls].count('peer_review') == 4
+    assert len(orch.ai.calls) == 9
+
+
+@pytest.mark.asyncio
+async def test_durable_review_recovery_is_idempotent(council):
+    from sqlalchemy import select
+    from app.collective_db import PeerReview, ReviewBatch
+    from app.collective_store import save_review_package
+    from app.reviews import ModelIdentity, Review
+
+    orch, sid = council
+    valid, result = await save_durable_review_package(orch, sid)
+    evidence = []
+    assert await orch._recover_persisted_review(sid, 'groq_expert', valid, set(), evidence)
+    first = list(evidence)
+    assert len(first) == 3
+    assert [item.review.target for item in first] == [item.target for item in valid]
+    assert all(item.actual_model == ModelIdentity('fixture-reviewer', 'fixture')
+               for item in first)
+    assert len({(item.review.reviewer, item.review.target) for item in first}) == 3
+    assert await orch._recover_persisted_review(sid, 'groq_expert', valid, set(), evidence)
+    assert evidence == first
+    assert len(evidence) == 3
+
+    async with orch.sessions() as db:
+        batch = (await db.execute(select(ReviewBatch).where(
+            ReviewBatch.session_id == sid,
+            ReviewBatch.reviewer_slot == 'groq_expert'))).scalar_one()
+        rows = list((await db.scalars(select(PeerReview).where(
+            PeerReview.session_id == sid,
+            PeerReview.reviewer_slot == 'groq_expert'))).all())
+        before = (batch.status, batch.completed_at, batch.canonical_model_id,
+                  [(row.target_slot, row.score, row.status, row.correctness, row.rationale)
+                   for row in sorted(rows, key=lambda row: row.target_slot)])
+
+    replacement = [Review(reviewer='groq_expert', target=item.target, correctness=1,
+                          reasoning=1, completeness=1, instruction_adherence=1,
+                          rationale='replacement') for item in valid]
+    assert not await save_review_package(orch.sessions, sid, 'groq_expert', replacement,
+                                         set(), result, orch.s)
+    durable_again = []
+    assert await orch._recover_persisted_review(
+        sid, 'groq_expert', replacement, set(), durable_again)
+    assert durable_again == first
+    assert await orch._recover_persisted_review(
+        sid, 'groq_expert', replacement, set(), evidence)
+    assert evidence == first
+
+    async with orch.sessions() as db:
+        batch = (await db.execute(select(ReviewBatch).where(
+            ReviewBatch.session_id == sid,
+            ReviewBatch.reviewer_slot == 'groq_expert'))).scalar_one()
+        rows = list((await db.scalars(select(PeerReview).where(
+            PeerReview.session_id == sid,
+            PeerReview.reviewer_slot == 'groq_expert'))).all())
+        after = (batch.status, batch.completed_at, batch.canonical_model_id,
+                 [(row.target_slot, row.score, row.status, row.correctness, row.rationale)
+                  for row in sorted(rows, key=lambda row: row.target_slot)])
+    assert after == before
+    assert orch.ai.calls == []
+
+
+@pytest.mark.asyncio
+async def test_durable_review_verification_error_is_not_confirmed(council, monkeypatch):
+    from sqlalchemy import select
+    from app.collective_db import PeerReview
+
+    orch, sid = council
+    valid, _ = await save_durable_review_package(orch, sid)
+    original_sessions = orch.sessions
+    evidence = []
+
+    def unavailable():
+        raise OperationalError('test', {}, Exception('verification unavailable'))
+
+    monkeypatch.setattr(orch, 'sessions', unavailable)
+    assert not await orch._recover_persisted_review(
+        sid, 'groq_expert', valid, set(), evidence)
+    assert evidence == []
+    async with original_sessions() as db:
+        rows = list((await db.scalars(select(PeerReview).where(
+            PeerReview.session_id == sid,
+            PeerReview.reviewer_slot == 'groq_expert'))).all())
+    assert len(rows) == 3 and all(row.status == 'succeeded' for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_mixed_review_package_recovered_after_close_error(council, monkeypatch):
+    from sqlalchemy import select
+    from app.collective_db import PeerReview, ReviewBatch
+
+    orch, sid = council
+    orch.ai.mode = 'success'
+    orch.s.council_budget = 60
+    limit_review_response(monkeypatch, orch, 'groq', 2)
+    marker, captured = instrument_review_save(monkeypatch, 'groq_expert')
+    original_close = AsyncSession.close
+    injected = False
+
+    async def close(db):
+        nonlocal injected
+        if not injected and marker.get():
+            injected = True
+            await original_close(db)
+            raise RuntimeError('injected mixed review close failure')
+        await original_close(db)
+
+    monkeypatch.setattr(AsyncSession, 'close', close)
+    await orch.run(sid)
+    assert injected and len(captured['valid']) == 2 and len(captured['invalid']) == 1
+    invalid_target = next(iter(captured['invalid']))
+    row, experts, result = await snapshot(orch, sid)
+    assert row.status == result.status == 'partial'
+    assert result.synthesis_status == 'succeeded' and result.final_text == 'corrected code'
+    assert all(expert.status == 'succeeded' for expert in experts)
+    async with orch.sessions() as db:
+        batches = list((await db.scalars(
+            select(ReviewBatch).where(ReviewBatch.session_id == sid))).all())
+        reviews = list((await db.scalars(
+            select(PeerReview).where(PeerReview.session_id == sid))).all())
+    batch = next(item for item in batches if item.reviewer_slot == 'groq_expert')
+    assert batch.status == 'invalid' and batch.error_code == 'invalid_response'
+    assert batch.completed_at is not None
+    assert sum(item.status == 'succeeded' for item in batches) == 3
+    package = {item.target_slot: item for item in reviews
+               if item.reviewer_slot == 'groq_expert'}
+    assert set(package) == {item.target for item in captured['valid']} | {invalid_target}
+    for item in captured['valid']:
+        persisted = package[item.target]
+        assert persisted.status in {'succeeded', 'invalid'}
+        assert persisted.score is not None
+        assert not (persisted.status == 'invalid'
+                    and persisted.rationale == 'invalid_response')
+    invalid_row = package[invalid_target]
+    assert (invalid_row.status, invalid_row.rationale, invalid_row.score) == (
+        'invalid', 'invalid_response', None)
+    assert sum(item.status == 'succeeded' for item in reviews) == 11
+    prompt_reviews = synthesis_reviews(orch)
+    pairs = [(item['reviewer'], item['target']) for item in prompt_reviews]
+    assert len(pairs) == len(set(pairs)) == 11
+    assert set(pairs) == expected_review_pairs(orch) - {('groq_expert', invalid_target)}
+    assert [call[3] for call in orch.ai.calls].count('peer_review') == 4
+    assert len(orch.ai.calls) == 9
+
+
+@pytest.mark.asyncio
+async def test_fully_invalid_review_package_recovered_after_close_error(council, monkeypatch):
+    from sqlalchemy import select
+    from app.collective_db import PeerReview, ReviewBatch
+
+    orch, sid = council
+    orch.ai.mode = 'success'
+    orch.s.council_budget = 60
+    limit_review_response(monkeypatch, orch, 'groq', 0)
+    marker, captured = instrument_review_save(monkeypatch, 'groq_expert')
+    recovery_results = []
+    original_recover = orch._recover_persisted_review
+
+    async def recover(*args, **kwargs):
+        result = await original_recover(*args, **kwargs)
+        recovery_results.append(result)
+        return result
+
+    monkeypatch.setattr(orch, '_recover_persisted_review', recover)
+    original_close = AsyncSession.close
+    injected = False
+
+    async def close(db):
+        nonlocal injected
+        if not injected and marker.get():
+            injected = True
+            await original_close(db)
+            raise RuntimeError('injected fully invalid review close failure')
+        await original_close(db)
+
+    monkeypatch.setattr(AsyncSession, 'close', close)
+    await orch.run(sid)
+    assert injected and captured['valid'] == [] and len(captured['invalid']) == 3
+    assert recovery_results == [True]
+    row, experts, result = await snapshot(orch, sid)
+    assert row.status == result.status == 'partial'
+    assert result.synthesis_status == 'succeeded' and result.final_text == 'corrected code'
+    assert all(expert.status == 'succeeded' for expert in experts)
+    async with orch.sessions() as db:
+        batches = list((await db.scalars(
+            select(ReviewBatch).where(ReviewBatch.session_id == sid))).all())
+        reviews = list((await db.scalars(
+            select(PeerReview).where(PeerReview.session_id == sid))).all())
+    batch = next(item for item in batches if item.reviewer_slot == 'groq_expert')
+    assert batch.status == 'invalid' and batch.error_code == 'invalid_response'
+    assert batch.completed_at is not None
+    assert sum(item.status == 'succeeded' for item in batches) == 3
+    package = [item for item in reviews if item.reviewer_slot == 'groq_expert']
+    assert len(package) == 3
+    assert all(item.status == 'invalid' and item.rationale == 'invalid_response'
+               and item.score is None for item in package)
+    assert sum(item.status == 'succeeded' for item in reviews) == 9
+    prompt_reviews = synthesis_reviews(orch)
+    pairs = [(item['reviewer'], item['target']) for item in prompt_reviews]
+    assert len(pairs) == len(set(pairs)) == 9
+    assert set(pairs) == expected_review_pairs(
+        orch, [slot.name for slot in orch.s.collective_participants
+               if slot.name != 'groq_expert'])
+    assert all(item['reviewer'] != 'groq_expert' for item in prompt_reviews)
+    assert len(orch.ai.calls) == 9
+
+
+@pytest.mark.asyncio
+async def test_incomplete_or_corrupt_review_package_is_not_confirmed(council):
+    from sqlalchemy import select
+    from app.collective_db import PeerReview, ReviewBatch
+
+    orch, sid = council
+    mixed_invalid = {'participant_d'}
+    full_invalid = {'groq_expert', 'zai_expert', 'participant_d'}
+    mixed_valid, _ = await save_durable_review_package(
+        orch, sid, 'groq_expert', invalid_targets=mixed_invalid,
+        canonical_id='fixture-groq')
+    full_valid, _ = await save_durable_review_package(
+        orch, sid, 'cloudflare_expert', invalid_targets=full_invalid,
+        canonical_id='fixture-cloudflare')
+    assert full_valid == []
+
+    async def recover(reviewer, valid, invalid):
+        evidence = []
+        confirmed = await orch._recover_persisted_review(
+            sid, reviewer, valid, invalid, evidence)
+        return confirmed, evidence
+
+    confirmed, evidence = await recover('groq_expert', mixed_valid, mixed_invalid)
+    assert confirmed
+    assert [item.review.target for item in evidence] == [item.target for item in mixed_valid]
+    confirmed, evidence = await recover('cloudflare_expert', [], full_invalid)
+    assert confirmed and evidence == []
+
+    async with orch.sessions() as db:
+        valid_row = await get_child(db, PeerReview, sid, 'groq_expert',
+                                    mixed_valid[0].target)
+        valid_original = (valid_row.status, valid_row.score, valid_row.rationale)
+        invalid_target = next(iter(mixed_invalid))
+        invalid_row = await get_child(db, PeerReview, sid, 'groq_expert',
+                                      invalid_target)
+        invalid_original = (invalid_row.status, invalid_row.correctness,
+                            invalid_row.reasoning, invalid_row.completeness,
+                            invalid_row.instruction_adherence, invalid_row.score,
+                            invalid_row.rationale)
+        batch = await get_child(db, ReviewBatch, sid, 'groq_expert')
+        batch_original = (batch.status, batch.completed_at)
+    assert valid_original[0] == 'succeeded'
+    assert invalid_original == (
+        'invalid', None, None, None, None, None, 'invalid_response')
+    assert batch_original[0] == 'invalid' and batch_original[1] is not None
+
+    async def set_review(reviewer, target, **values):
+        async with orch.sessions() as db:
+            row = await get_child(db, PeerReview, sid, reviewer, target)
+            for name, value in values.items():
+                setattr(row, name, value)
+            await db.commit()
+
+    async def set_batch(reviewer, **values):
+        async with orch.sessions() as db:
+            row = await get_child(db, ReviewBatch, sid, reviewer)
+            for name, value in values.items():
+                setattr(row, name, value)
+            await db.commit()
+
+    async def assert_rejected(reviewer, valid, invalid):
+        confirmed, evidence = await recover(reviewer, valid, invalid)
+        assert not confirmed
+        assert evidence == []
+
+    await set_review('groq_expert', mixed_valid[0].target, status='pending')
+    await assert_rejected('groq_expert', mixed_valid, mixed_invalid)
+    await set_review('groq_expert', mixed_valid[0].target,
+                     status=valid_original[0])
+
+    await set_review('groq_expert', mixed_valid[0].target, status='invalid',
+                     score=None, rationale='corrupt_rejection')
+    await assert_rejected('groq_expert', mixed_valid, mixed_invalid)
+    await set_review('groq_expert', mixed_valid[0].target,
+                     status=valid_original[0], score=valid_original[1],
+                     rationale=valid_original[2])
+
+    await set_review('groq_expert', invalid_target, status='succeeded',
+                     correctness=80, reasoning=80, completeness=80,
+                     instruction_adherence=80, score=80.0, rationale='evidence')
+    await assert_rejected('groq_expert', mixed_valid, mixed_invalid)
+    await set_review('groq_expert', invalid_target,
+                     status=invalid_original[0], correctness=invalid_original[1],
+                     reasoning=invalid_original[2], completeness=invalid_original[3],
+                     instruction_adherence=invalid_original[4],
+                     score=invalid_original[5], rationale=invalid_original[6])
+
+    await set_review('groq_expert', invalid_target, score=80.0)
+    await assert_rejected('groq_expert', mixed_valid, mixed_invalid)
+    await set_review('groq_expert', invalid_target, score=None)
+
+    await set_batch('groq_expert', status='succeeded')
+    await assert_rejected('groq_expert', mixed_valid, mixed_invalid)
+    await set_batch('groq_expert', status=batch_original[0])
+
+    await set_batch('groq_expert', completed_at=None)
+    await assert_rejected('groq_expert', mixed_valid, mixed_invalid)
+    await set_batch('groq_expert', completed_at=batch_original[1])
+
+    await set_batch('cloudflare_expert', status='succeeded')
+    await assert_rejected('cloudflare_expert', [], full_invalid)
+    await set_batch('cloudflare_expert', status='invalid')
+
+    async with orch.sessions() as db:
+        row = await get_child(db, PeerReview, sid, 'groq_expert',
+                              mixed_valid[0].target)
+        await db.delete(row)
+        await db.commit()
+    await assert_rejected('groq_expert', mixed_valid, mixed_invalid)
+
+    async with orch.sessions() as db:
+        row = await get_child(db, PeerReview, sid, 'cloudflare_expert',
+                              next(iter(full_invalid)))
+        await db.delete(row)
+        await db.commit()
+    await assert_rejected('cloudflare_expert', [], full_invalid)
+
+
 @pytest.mark.asyncio
 async def test_saved_synthesis_resists_late_failure_and_replay(council):
     orch, sid = council
