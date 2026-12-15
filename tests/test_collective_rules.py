@@ -62,6 +62,36 @@ def test_median_and_partial_coverage_without_fake_zeroes():
     assert result.reason == "insufficient_coverage"
 
 
+def test_equal_exact_medians_with_two_and_three_reviews():
+    reviews = [
+        ReviewEvidence(
+            Review(reviewer=reviewer, target=target, correctness=correctness,
+                   reasoning=reasoning, completeness=completeness,
+                   instruction_adherence=adherence, rationale="Test rationale"),
+            ANSWERS[reviewer],
+        )
+        for reviewer, target, correctness, reasoning, completeness, adherence in (
+            ("B", "A", 100, 1, 100, 24),
+            ("C", "A", 100, 2, 100, 23),
+            ("A", "B", 100, 0, 100, 26),
+            ("C", "B", 100, 0, 100, 26),
+            ("D", "B", 100, 0, 100, 26),
+        )
+    ]
+    result = evaluate(SLOTS, ANSWERS, reviews)
+    assert result.winner is None
+    assert result.reason == "unresolved_capability_tie"
+    assert result.tied == ("A", "B")
+    assert result.status == "partial"
+    assert result.rejected == ()
+    a, b = result.candidates[:2]
+    assert (a.coverage, b.coverage) == (2, 3)
+    assert isinstance(a.score, float) and isinstance(b.score, float)
+    assert a.score == b.score == 63.9
+    for ordered_reviews in permutations(reviews):
+        assert evaluate(SLOTS, ANSWERS, ordered_reviews) == result
+
+
 def test_unknown_actual_identity_not_independent():
     result = evaluate(SLOTS, ANSWERS, [vote("B", "A", model=ModelIdentity()), vote("C", "A")])
     assert result.winner is None

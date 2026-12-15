@@ -4,6 +4,7 @@ Scores use an integer 0..100 scale. Two independent votes are the minimum;
 missing votes are never replaced with zero. Catalog evidence is operator supplied.
 """
 from dataclasses import dataclass
+from fractions import Fraction
 from statistics import median
 from typing import Annotated, Mapping, Sequence
 
@@ -154,18 +155,25 @@ def evaluate(slots: Sequence[ModelSlot], answers: Mapping[str, ModelIdentity],
                 accepted.pop(pair)
                 rejected.append((*pair, "duplicate_reviewer_model"))
     candidates = []
+    exact_scores = {}
     for name in names:
-        values = [item.review.score for pair, item in accepted.items() if pair[1] == name]
+        # Build rational scores from integer components, not rounded floats.
+        values = [Fraction(8 * r.correctness + 5 * r.reasoning
+                           + 4 * r.completeness + 3 * r.instruction_adherence, 20)
+                  for pair, item in accepted.items() if pair[1] == name
+                  for r in (item.review,)]
         eligible = (name in answers and answers[name].confirmed
                     and name not in disqualified and len(values) >= 2)
+        if eligible:
+            exact_scores[name] = median(values)
         candidates.append(CandidateEvaluation(
-            name, float(median(values)) if eligible else None,
+            name, float(exact_scores[name]) if eligible else None,
             len(values), disqualified=name in disqualified))
     eligible = [c for c in candidates if c.score is not None]
     winner, reason, tied = None, "insufficient_coverage", ()
     if eligible:
-        best = max(c.score for c in eligible)
-        tied = tuple(c.slot for c in eligible if c.score == best)
+        best = max(exact_scores[c.slot] for c in eligible)
+        tied = tuple(c.slot for c in eligible if exact_scores[c.slot] == best)
         winner, reason = tied[0], "median"
         if len(tied) > 1:
             records = []
