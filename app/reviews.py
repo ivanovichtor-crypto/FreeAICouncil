@@ -107,8 +107,8 @@ def evaluate(slots: Sequence[ModelSlot], answers: Mapping[str, ModelIdentity],
 
     `answers` contains successful generation identities. Reviewer identities are
     from the review call itself and may differ after fallback. Duplicate pair
-    objects are all rejected (not last-write-wins). Ties require comparable
-    capability evidence with a unique best rating; otherwise no winner is chosen.
+    objects are all rejected (not last-write-wins). Equal exact maxima are
+    coequal finalists; ratings and task_type remain accepted for compatibility.
     """
     pairs = expected_pairs(slots)
     names = [slot.name for slot in slots]
@@ -176,25 +176,12 @@ def evaluate(slots: Sequence[ModelSlot], answers: Mapping[str, ModelIdentity],
         tied = tuple(c.slot for c in eligible if exact_scores[c.slot] == best)
         winner, reason = tied[0], "median"
         if len(tied) > 1:
-            records = []
-            for name in tied:
-                found = [r for r in ratings if r.canonical_id == answers[name].canonical_id
-                         and r.task_type == task_type]
-                records.append(found[0] if len(found) == 1 else None)
-            comparable = (all(r is not None for r in records)
-                          and len({(r.methodology, r.scale, r.source, r.higher_is_better)
-                                   for r in records if r is not None}) == 1)
-            winner, reason = None, "unresolved_capability_tie"
-            if comparable:
-                choose = max if records[0].higher_is_better else min
-                top = choose(r.value for r in records)
-                rated = [name for name, r in zip(tied, records) if r.value == top]
-                if len(rated) == 1:
-                    winner, reason = rated[0], "capability_rating"
+            winner, reason = None, "multiple_finalists"
     missing = tuple(pair for pair in pairs if pair not in accepted)
-    # This is evaluation completeness, not the final session status: synthesis
-    # must still succeed before a future orchestrator may report completed.
+    # Unique winners still require synthesis. A fully evidenced tie is already
+    # a complete result and needs no synthesis.
     status = ("failed" if not answers else
-              "completed" if not missing and winner is not None else "partial")
+              "completed" if not missing and (winner is not None or reason == "multiple_finalists")
+              else "partial")
     return Evaluation(tuple(candidates), winner, reason, tied, missing,
                       tuple(sorted(rejected)), status)

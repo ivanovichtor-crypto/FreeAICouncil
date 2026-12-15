@@ -47,6 +47,8 @@ async def test_full_cycle(flow):
     assert len({(r['reviewer_slot'],r['target_slot']) for r in data['peer_reviews']})==12
     result=data['collective_result']
     assert result['winner_slot']=='groq_expert'
+    assert result['selection_reason']=='median'
+    assert result['status']=='completed'
     assert result['synthesis_status']=='succeeded' and result['final_text']=='corrected code'
     assert [call[3] for call in ai.calls].count('generation')==4
     assert [call[3] for call in ai.calls].count('peer_review')==4
@@ -93,6 +95,71 @@ async def test_synthesis_budget_preserves_answers(flow):
     assert all(e['status']=='succeeded' for e in data['experts'])
     assert data['collective_result']['error_code']=='context_budget_exceeded'
     assert not any(x[3]=='synthesis' for x in ai.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('leaders_count', [2, 3, 4])
+@pytest.mark.parametrize('coverage', ['full', 'missing_batch', 'invalid_pair'])
+async def test_finalists_persist_through_api_and_settlement(flow, monkeypatch, leaders_count, coverage):
+    from app.ai import AIError
+    from app.peer_review import REVIEW_SYSTEM, SYNTHESIS_SYSTEM
+
+    app, client, ai = flow
+    slots = app.state.settings.collective_participants
+    leaders = tuple(slot.name for slot in slots[:leaders_count])
+    leader_texts = {'saved-' + slot.provider for slot in slots[:leaders_count]}
+    original = ai.generate
+    synthesis_calls = []
+
+    async def generate(routes, settings, system, prompt, output):
+        if system == SYNTHESIS_SYSTEM:
+            synthesis_calls.append(routes[0])
+        if (system == REVIEW_SYSTEM and coverage == 'missing_batch'
+                and routes[0] in slots[-1].routes):
+            raise AIError('timeout', 'Synthetic missing review batch')
+        result = await original(routes, settings, system, prompt, output)
+        if system == REVIEW_SYSTEM:
+            targets = {a['target']: a['text'] for a in json.loads(prompt)['answers']}
+            items = json.loads(result.text)
+            for item in items:
+                score = 90 if targets[item['target']] in leader_texts else 60
+                for field in ('correctness', 'reasoning', 'completeness', 'instruction_adherence'):
+                    item[field] = score
+            if coverage == 'invalid_pair' and routes[0].provider == slots[-1].provider:
+                items[0]['correctness'] = 'invalid'
+            result.text = json.dumps(items)
+        return result
+
+    monkeypatch.setattr(ai, 'generate', generate)
+    sid, data = await finish(client)
+    expected = 'completed' if coverage == 'full' else 'partial'
+    result = data['collective_result']
+    assert data['status'] == result['status'] == expected
+    assert result['selection_reason'] == 'multiple_finalists'
+    assert result['winner_slot'] is None
+    assert json.loads(result['tied_slots']) == list(leaders)
+    assert result['synthesis_status'] == 'skipped'
+    assert result['final_text'] is None
+    assert result['error_code'] is None and result['error_message'] is None
+    assert data['error_code'] is None and data['error_message'] is None
+    assert len(data['experts']) == 4
+    assert all(e['status'] == 'succeeded' and e['text'] for e in data['experts'])
+    assert len(data['peer_reviews']) == 12
+    assert sum(r['status'] == 'succeeded' for r in data['peer_reviews']) == {
+        'full': 12, 'missing_batch': 9, 'invalid_pair': 11}[coverage]
+    assert not synthesis_calls and not any(call[3] == 'synthesis' for call in ai.calls)
+    async with app.state.sessions() as db:
+        parent = await db.get(CouncilSession, sid)
+        saved = await db.get(CollectiveResult, sid)
+        assert parent.status == saved.status == expected
+        assert saved.winner_slot is None
+        assert saved.selection_reason == 'multiple_finalists'
+        assert isinstance(saved.tied_slots, str)
+        assert json.loads(saved.tied_slots) == list(leaders)
+        assert saved.synthesis_status == 'skipped' and saved.final_text is None
+        assert saved.error_code is None and saved.error_message is None
+        assert await db.scalar(select(func.count()).select_from(JudgeResponse)) == 0
+    assert not [t for t in asyncio.all_tasks() if t.get_name().startswith(sid) and not t.done()]
 
 
 @pytest.mark.asyncio

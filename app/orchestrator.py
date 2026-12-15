@@ -411,10 +411,18 @@ class Orchestrator:
         failed_batches = await read(self.sessions,ReviewBatch,sid)
         budget_limited = any(r.error_code == 'context_budget_exceeded' for r in [*failed_answers,*failed_batches])
         if evaluation.winner is None:
-            await update(self.sessions, CollectiveResult, sid, synthesis_status='skipped',
-                         error_code=evaluation.reason)
-            await settle(sid, None, 'context_budget_exceeded' if budget_limited else evaluation.reason,
-                               'No independently established winner', start)
+            if evaluation.reason == 'multiple_finalists':
+                await update(self.sessions, CollectiveResult, sid, synthesis_status='skipped',
+                             final_text=None, error_code=None, error_message=None)
+                status = ('completed' if evaluation.status == 'completed'
+                          and not local_cancellation and not budget_limited else 'partial')
+                await settle(sid, status, 'context_budget_exceeded' if budget_limited else None,
+                             'Council token budget exceeded' if budget_limited else None, start)
+            else:
+                await update(self.sessions, CollectiveResult, sid, synthesis_status='skipped',
+                             error_code=evaluation.reason)
+                await settle(sid, None, 'context_budget_exceeded' if budget_limited else evaluation.reason,
+                             'No independently established winner', start)
             return
         winner = identities[evaluation.winner].canonical_id
         slot = next(slot for slot in slots if slot.name == evaluation.winner)

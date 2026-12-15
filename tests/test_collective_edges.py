@@ -41,10 +41,17 @@ async def test_degraded_cycle(flow,monkeypatch,mode):
         return result
     monkeypatch.setattr(ai,'generate',generate)
     _,data=await finish(c)
-    assert data['status']=='partial',data
+    assert data['status']==('completed' if mode=='tie' else 'partial'),data
     assert all(r['status'] not in {'pending','running'} for r in data['peer_reviews'])
     if mode=='tie':
-        assert data['collective_result']['selection_reason']=='unresolved_capability_tie'
+        result=data['collective_result']
+        assert result['selection_reason']=='multiple_finalists'
+        assert result['status']=='completed'
+        assert result['winner_slot'] is None
+        assert set(json.loads(result['tied_slots']))=={e['expert_slot'] for e in data['experts']}
+        assert result['synthesis_status']=='skipped' and result['final_text'] is None
+        assert result['error_code'] is None and result['error_message'] is None
+        assert data['error_code'] is None and data['error_message'] is None
         assert not calls
     if mode in ('invalid','conflict'):assert not calls
     if mode=='winner_mismatch':

@@ -10,27 +10,29 @@ from app.reviews import ModelIdentity, Review, evaluate, expected_pairs
 from test_collective_rules import ANSWERS, SLOTS, full_reviews, rating, vote
 
 
-@pytest.mark.parametrize("values,direction,winner", [
-    ((1, 4, 3, 2), True, "B"),
-    ((1, 4, 3, 2), False, "A"),
-    ((4, 4, 3, 2), True, None),
-    ((1, 1, 3, 2), False, None),
-    ((2, 2, 2, 2), True, None),
+@pytest.mark.parametrize("values,direction", [
+    ((1, 4, 3, 2), True),
+    ((1, 4, 3, 2), False),
+    ((4, 4, 3, 2), True),
+    ((1, 1, 3, 2), False),
+    ((2, 2, 2, 2), True),
 ])
-def test_rating_direction_and_equal_best(values, direction, winner):
+def test_rating_direction_cannot_select_one_finalist(values, direction):
     records = [rating(n, v, higher_is_better=direction) for n, v in zip("ABCD", values)]
     result = evaluate(SLOTS, ANSWERS, full_reviews(), records)
-    assert result.winner == winner
-    assert result.reason == ("capability_rating" if winner else "unresolved_capability_tie")
-    assert result.status == ("completed" if winner else "partial")
+    assert result.winner is None
+    assert result.reason == "multiple_finalists"
+    assert result.tied == tuple("ABCD")
+    assert result.status == "completed"
 
 
 def test_mixed_metric_directions_are_not_comparable():
     records = [rating(n, i, higher_is_better=n != "D") for i, n in enumerate("ABCD")]
     result = evaluate(SLOTS, ANSWERS, full_reviews(), records)
     assert result.winner is None
-    assert result.reason == "unresolved_capability_tie"
-    assert result.status == "partial"
+    assert result.reason == "multiple_finalists"
+    assert result.tied == tuple("ABCD")
+    assert result.status == "completed"
 
 
 @pytest.mark.parametrize("case", ["invalid", "duplicate", "missing_reviewer", "missing_target"])

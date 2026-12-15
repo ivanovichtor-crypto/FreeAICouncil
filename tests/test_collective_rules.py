@@ -38,11 +38,11 @@ def test_twelve_unique_directed_pairs_no_diagonal():
             expected_pairs(slots)
 
 
-def test_complete_reviews_do_not_resolve_capability_tie():
+def test_complete_reviews_return_all_finalists():
     result = evaluate(SLOTS, ANSWERS, full_reviews())
-    assert result.status == "partial"
+    assert result.status == "completed"
     assert result.winner is None
-    assert result.reason == "unresolved_capability_tie"
+    assert result.reason == "multiple_finalists"
     assert result.tied == tuple("ABCD")
     assert result.missing_pairs == ()
     assert all(c.score == 80 and c.coverage == 3 for c in result.candidates)
@@ -80,7 +80,7 @@ def test_equal_exact_medians_with_two_and_three_reviews():
     ]
     result = evaluate(SLOTS, ANSWERS, reviews)
     assert result.winner is None
-    assert result.reason == "unresolved_capability_tie"
+    assert result.reason == "multiple_finalists"
     assert result.tied == ("A", "B")
     assert result.status == "partial"
     assert result.rejected == ()
@@ -132,18 +132,16 @@ def test_missing_generation_and_empty_council():
         evaluate(SLOTS, {"unknown": ModelIdentity()}, [])
 
 
-def test_ratings_require_complete_comparable_evidence():
+def test_ratings_never_resolve_equal_scores():
     reviews = full_reviews()
     ratings = [rating(n, v) for n, v in zip("ABCD", (1, 4, 3, 2))]
-    result = evaluate(SLOTS, ANSWERS, reviews, ratings)
-    assert result.winner == "B"
-    assert result.reason == "capability_rating"
-    for records in (ratings[:3], ratings[:3] + [rating("D", 2, source="other")]):
-        result = evaluate(SLOTS, ANSWERS, reviews, records)
-        assert result.winner is None
-        assert result.reason == "unresolved_capability_tie"
-        assert result.status == "partial"
-    assert evaluate(SLOTS, ANSWERS, reviews, ratings, "coding").reason == "unresolved_capability_tie"
+    baseline = evaluate(SLOTS, ANSWERS, reviews)
+    for records in (ratings, ratings[:3], ratings[:3] + [rating("D", 2, source="other")]):
+        assert evaluate(SLOTS, ANSWERS, reviews, records) == baseline
+        assert evaluate(SLOTS, ANSWERS, reviews, records, "coding") == baseline
+    assert baseline.winner is None
+    assert baseline.reason == "multiple_finalists"
+    assert baseline.status == "completed"
 
 
 def test_evaluation_not_dependent_on_completion_order():
@@ -158,6 +156,31 @@ def test_invalid_scores_rejected(field, score):
     data[field] = score
     with pytest.raises(ValidationError):
         Review(**data)
+
+
+@pytest.mark.parametrize("leaders", [("A", "B"), ("A", "B", "C"), tuple("ABCD")])
+def test_all_exact_leaders_become_finalists(leaders):
+    reviews = [vote(a, b, 90 if b in leaders else 60) for a, b in expected_pairs(SLOTS)]
+    result = evaluate(SLOTS, ANSWERS, reviews)
+    assert result.winner is None
+    assert result.reason == "multiple_finalists"
+    assert result.tied == leaders
+    assert result.status == "completed"
+    assert evaluate(SLOTS, ANSWERS, list(reversed(reviews))) == result
+
+
+def test_close_but_unequal_exact_scores_have_unique_winner():
+    reviews = full_reviews()
+    # One criterion point changes one vote by 0.15, and a two-vote
+    # median by 0.075. No tolerance may collapse these distinct values.
+    reviews = [r for r in reviews if (r.review.reviewer, r.review.target) != ("D", "A")]
+    index = next(i for i, r in enumerate(reviews) if (r.review.reviewer, r.review.target) == ("B", "A"))
+    item = reviews[index]
+    reviews[index] = ReviewEvidence(item.review.model_copy(update={"instruction_adherence": 81}), item.actual_model)
+    result = evaluate(SLOTS, ANSWERS, reviews)
+    assert result.winner == "A" and result.reason == "median"
+    assert result.candidates[0].score == 80.075
+    assert result.status == "partial"
 
 
 def test_rating_validation():
