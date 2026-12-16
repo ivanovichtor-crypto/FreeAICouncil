@@ -241,6 +241,18 @@ def create_app(settings=None,ai_client=None):
             app.state.manager=TaskManager(s.max_active_councils);ai=injected or FreeLMClient();app.state.ai=ai;app.state.ai_sem=asyncio.Semaphore(s.max_ai_calls)
             async with sessions() as db:
                 rows=list((await db.execute(select(CouncilSession).where(CouncilSession.status.in_(['pending','running'])))).scalars())
+                # Each v2 recovery owns one transaction, including its write claim.
+                ids = [(row.id, row.protocol_version) for row in rows]
+                await db.rollback()
+                from .collective_selection import recover_session
+                for sid, protocol in ids:
+                    if protocol == 2:
+                        async with db.begin():
+                            await recover_session(db, sid, s)
+                rows = list((await db.scalars(select(CouncilSession).where(
+                    CouncilSession.protocol_version == 1,
+                    CouncilSession.status.in_(['pending','running'])
+                ))).all())
                 for row in rows:
                     row.status='interrupted';row.phase='finished';row.error_code='process_interrupted';row.error_message='Process stopped before completion';row.finished_at=utcnow()
                     slots=list((await db.execute(select(ExpertResponse).where(ExpertResponse.session_id==row.id,ExpertResponse.status.in_(['pending','running'])))).scalars())
@@ -250,24 +262,6 @@ def create_app(settings=None,ai_client=None):
                     j=await db.get(JudgeResponse,row.id)
                     if j and j.status in ('pending','running'):
                         j.status='failed' if j.status=='running' else 'skipped';j.error_code='process_interrupted';j.error_message='Process stopped before completion';j.finished_at=utcnow();j.duration_ms=elapsed_ms(j.started_at,j.finished_at)
-                # Recover parent and collective children in one transaction.
-                from .collective_db import ReviewBatch, PeerReview, CollectiveResult
-                for row in rows:
-                    if row.protocol_version != 2:
-                        continue
-                    from .collective_reconcile import reconcile
-                    await reconcile(db,row.id,s)
-                    for model in (ReviewBatch, PeerReview):
-                        for child in (await db.scalars(select(model).where(model.session_id==row.id))).all():
-                            if child.status in ('pending','running'):
-                                child.status='failed' if child.status=='running' else 'skipped'
-                                if model is ReviewBatch:
-                                    child.error_code='process_interrupted';child.completed_at=utcnow()
-                                else:child.rationale='process_interrupted'
-                    result=await db.get(CollectiveResult,row.id)
-                    if result:
-                        result.status='interrupted';result.completed_at=utcnow()
-                        if result.synthesis_status in ('pending','running'):result.synthesis_status='skipped'
                 await db.commit()
         except BaseException:
             # Startup has not reached the shutdown finally; preserve its failure.

@@ -139,6 +139,8 @@ async def save_review_package(sessions, sid, reviewer, valid, invalid, result, s
 async def reconcile_reviews(sessions, sid, settings):
     from .collective_reconcile import reconcile
     async with sessions() as db:
+        from .collective_selection import persist_selection
         result = await reconcile(db,sid,settings)
+        await persist_selection(db, sid, result)
         await db.commit()
         return result

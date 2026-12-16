@@ -234,7 +234,6 @@ class Orchestrator:
         from .collective_store import update, read, metadata, save_review
         from .peer_review import blind_package, parse_package, REVIEW_SYSTEM, SYNTHESIS_SYSTEM
         from .reviews import ModelIdentity, ReviewEvidence, evaluate
-        from dataclasses import asdict
         import json
 
         settle = self._settle_checked
@@ -402,11 +401,7 @@ class Orchestrator:
                 if item.status == 'pending':
                     item.status, item.rationale = 'skipped', 'missing_review'
                     await db.commit()
-        await update(self.sessions, CollectiveResult, sid, status='running',
-                     aggregated_scores=json.dumps([asdict(c) for c in evaluation.candidates]),
-                     review_coverage=json.dumps(dict(missing=evaluation.missing_pairs, rejected=evaluation.rejected)),
-                     winner_slot=evaluation.winner, selection_reason=evaluation.reason,
-                     tied_slots=json.dumps(evaluation.tied))
+        await update(self.sessions, CollectiveResult, sid, status='running')
         failed_answers = await read(self.sessions,ExpertResponse,sid)
         failed_batches = await read(self.sessions,ReviewBatch,sid)
         budget_limited = any(r.error_code == 'context_budget_exceeded' for r in [*failed_answers,*failed_batches])
@@ -526,7 +521,9 @@ class Orchestrator:
                 status = "partial" if any(r.status == "succeeded" and r.text for r in experts) else "failed"
             if row.protocol_version == 2:
                 from .collective_reconcile import reconcile
-                await reconcile(db,sid,self.s)
+                from .collective_selection import persist_selection
+                evaluation = await reconcile(db,sid,self.s)
+                await persist_selection(db, sid, evaluation)
                 from .collective_db import ReviewBatch, PeerReview, CollectiveResult
                 batches = list((await db.scalars(select(ReviewBatch).where(ReviewBatch.session_id == sid))).all())
                 pairs = list((await db.scalars(select(PeerReview).where(PeerReview.session_id == sid))).all())
