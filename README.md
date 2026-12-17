@@ -122,9 +122,11 @@ Routes are currently defined in `Settings.experts` and `Settings.judge`, not con
 | Logical participant | Primary route | Ordered fallback |
 | --- | --- | --- |
 | `groq_expert` | Groq `openai/gpt-oss-20b` | OpenRouter `google/gemma-4-31b-it:free` |
-| `cloudflare_expert` | Cloudflare `@cf/openai/gpt-oss-20b` | Kilo `kilo-auto/free` |
+| `cloudflare_expert` | Cloudflare `@cf/openai/gpt-oss-120b` | Kilo `kilo-auto/free` |
 | `zai_expert` | ZAI `glm-4.7-flash` | OpenRouter `google/gemma-4-26b-a4b-it:free` |
 | `participant_d` | OpenRouter `google/gemma-4-31b-it:free` | Groq `openai/gpt-oss-120b` |
+
+Groq uses GPT-OSS-20B and Cloudflare uses GPT-OSS-120B. They are distinct models in the same family; different model sizes do not by themselves guarantee independent reasoning or independent reviews.
 
 Fallback changes the route, not the participant. Each concrete attempt is budgeted separately. FreeLM uses one provider per client, `strategy="priority"`, `hedge=False`, `max_attempts=1`, and a 60-second client timeout. The application tries subsequent eligible routes after failures; it does not implement an application-level Retry-After wait/retry loop. Rate limits, authentication errors, network timeouts, and provider failures are classified, but fallback does not guarantee recovery. Connections are scoped to a request rather than pooled across application calls.
 

@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from app.config import ModelIdentityEntry, Settings
+from app.config import ModelIdentityEntry, ModelRoute, Settings
 from app.reviews import resolve_identity
 
 
@@ -11,12 +11,47 @@ def entry(provider, model, canonical="shared"):
 
 
 def test_explicit_aliases_across_providers():
-    catalog = (entry("groq", "openai/gpt-oss-20b"),
-               entry("cloudflare", "@cf/openai/gpt-oss-20b"))
-    a = resolve_identity("groq", "openai/gpt-oss-20b", catalog)
-    b = resolve_identity("cloudflare", "@cf/openai/gpt-oss-20b", catalog)
+    catalog = (entry("groq", "openai/gpt-oss-120b"),
+               entry("cloudflare", "@cf/openai/gpt-oss-120b"))
+    a = resolve_identity("groq", "openai/gpt-oss-120b", catalog)
+    b = resolve_identity("cloudflare", "@cf/openai/gpt-oss-120b", catalog)
     assert a.confirmed and b.confirmed
     assert a.canonical_id == b.canonical_id
+
+
+def test_primary_route_inventory_and_cloudflare_model_change():
+    settings = Settings(_env_file=None)
+    slots = {slot.name: slot for slot in settings.collective_participants}
+
+    assert slots["groq_expert"].routes == (
+        ModelRoute("groq", "openai/gpt-oss-20b", "groq_api_key"),
+        ModelRoute("openrouter", "google/gemma-4-31b-it:free", "openrouter_api_key"),
+    )
+    assert slots["cloudflare_expert"].routes == (
+        ModelRoute("cloudflare", "@cf/openai/gpt-oss-120b",
+                   "cloudflare_api_token", "cloudflare_account_id"),
+        ModelRoute("kilo", "kilo-auto/free", "kilo_api_key", keyless=True),
+    )
+    assert slots["zai_expert"].routes == (
+        ModelRoute("zai", "glm-4.7-flash", "zai_api_key"),
+        ModelRoute("openrouter", "google/gemma-4-26b-a4b-it:free", "openrouter_api_key"),
+    )
+    assert slots["participant_d"].routes == (
+        ModelRoute("openrouter", "google/gemma-4-31b-it:free", "openrouter_api_key"),
+        ModelRoute("groq", "openai/gpt-oss-120b", "groq_api_key"),
+    )
+
+
+def test_fixture_canonical_identities_distinguish_groq_and_cloudflare_primaries():
+    from collective_fakes import configured
+
+    settings = configured()
+    groq = resolve_identity(
+        "groq", "openai/gpt-oss-20b", settings.model_identity_catalog)
+    cloudflare = resolve_identity(
+        "cloudflare", "@cf/openai/gpt-oss-120b", settings.model_identity_catalog)
+    assert groq.confirmed and cloudflare.confirmed
+    assert groq.canonical_id != cloudflare.canonical_id
 
 
 @pytest.mark.parametrize("provider,model", [

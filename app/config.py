@@ -186,7 +186,7 @@ class Settings(BaseSettings):
                 (
                     ModelRoute(
                         "cloudflare",
-                        "@cf/openai/gpt-oss-20b",
+                        "@cf/openai/gpt-oss-120b",
                         "cloudflare_api_token",
                         "cloudflare_account_id",
                     ),
