@@ -431,9 +431,22 @@ def create_app(settings=None,ai_client=None):
         ok,reason=s.readiness()
         if not app.state.ready:return False,'not_ready'
         return (ok,reason)
+    from .cohort import admit, load as load_cohort
+    @app.get('/api/readiness')
+    async def readiness():
+        status = s.readiness_status()
+        cohort = admit(s, status) if status.admission_ready else None
+        return dict(ready=app.state.ready and status.admission_ready,
+                    reason=status.reason if app.state.ready else 'not_ready',
+                    cohort=cohort.public() if cohort else None,
+                    available_count=len(status.assignments), total_slots=4)
+
     async def create(question,retry=None):
-        ok,reason=can_accept()
-        if not ok:raise HTTPException(503,detail={'code':reason,'message':'New councils are temporarily unavailable'})
+        status = s.readiness_status()
+        if not app.state.ready or not status.admission_ready:
+            raise HTTPException(503,detail={'code':status.reason or 'not_ready',
+                'message':'Для запуска нужны как минимум три независимых участника с действующими свидетельствами маршрутов'})
+        cohort = admit(s, status)
         mgr=app.state.manager
         acceptance=mgr.admit()
         if acceptance is None:
@@ -445,7 +458,7 @@ def create_app(settings=None,ai_client=None):
             async with app.state.sessions() as db:
                 import json
                 from .collective_store import initialize
-                db.add(CouncilSession(id=sid,question=question,status='pending',phase='accepted',min_success=2,retry_of_session_id=retry,protocol_version=2,config_snapshot=json.dumps({'slots':[slot.name for slot in s.collective_participants], 'token_budget':s.token_budget})))
+                db.add(CouncilSession(id=sid,question=question,status='pending',phase='accepted',min_success=2,retry_of_session_id=retry,protocol_version=2,config_snapshot=json.dumps({'slots':[slot.name for slot in cohort.slots], 'token_budget':s.token_budget, 'cohort':cohort.model_dump(mode='json')})))
                 await db.flush()
                 await initialize(db,sid,s)
                 await db.commit()
@@ -469,7 +482,11 @@ def create_app(settings=None,ai_client=None):
             row=await db.get(CouncilSession,sid)
             if not row:raise HTTPException(404,detail={'code':'not_found','message':'Council not found'})
             ex=list((await db.execute(select(ExpertResponse).where(ExpertResponse.session_id==sid).order_by(ExpertResponse.expert_slot))).scalars());j=await db.get(JudgeResponse,sid);warnings=[]
-            if len([e for e in ex if e.status=='succeeded'])<(4 if row.protocol_version==2 else 3):warnings.append('Экспертный состав неполный или ещё выполняется')
+            cohort = load_cohort(row.config_snapshot) if row.protocol_version == 2 else None
+            if cohort is not None and len(cohort.slots) == 3:
+                warnings.append(cohort.public()['warning'])
+            expected = len(cohort.slots) if cohort is not None else (4 if row.protocol_version == 2 else 3)
+            if len([e for e in ex if e.status=='succeeded']) < expected:warnings.append('Экспертный состав неполный или ещё выполняется')
             models=[(e.actual_provider,e.actual_model) for e in ex if e.status=='succeeded' and e.actual_provider and e.actual_model]
             if len(set(models))<len(models):warnings.append('Несколько слотов сообщили одинаковые фактические provider/model')
             from .collective_db import ReviewBatch, PeerReview, CollectiveResult
@@ -478,7 +495,7 @@ def create_app(settings=None,ai_client=None):
             batches=list((await db.scalars(select(ReviewBatch).where(ReviewBatch.session_id==sid))).all())
             reviews=list((await db.scalars(select(PeerReview).where(PeerReview.session_id==sid))).all())
             collective=await db.get(CollectiveResult,sid)
-            return CouncilOut(config_snapshot=__import__('json').loads(row.config_snapshot),protocol_version=row.protocol_version,review_batches=[fields(x) for x in batches],peer_reviews=[fields(x) for x in reviews],collective_result=fields(collective),session_id=row.id,question=row.question,status=row.status,phase=row.phase,created_at=row.created_at,updated_at=row.updated_at,started_at=row.started_at,finished_at=row.finished_at,duration_ms=row.duration_ms,min_success=row.min_success,retry_of_session_id=row.retry_of_session_id,error_code=row.error_code,error_message=row.error_message,experts=[SlotOut(canonical_model_id=e.canonical_model_id,identity_source=e.identity_source,identity_confirmed=e.identity_confirmed,expert_slot=e.expert_slot,requested_provider=e.requested_provider,requested_model=e.requested_model,actual_provider=e.actual_provider,actual_model=e.actual_model,status=e.status,text=e.text,error_code=e.error_code,error_message=e.error_message,duration_ms=e.duration_ms,truncated=e.truncated) for e in ex],judge=JudgeOut(status=j.status,requested_provider=j.requested_provider,requested_model=j.requested_model,actual_provider=j.actual_provider,actual_model=j.actual_model,text=j.text,error_code=j.error_code,error_message=j.error_message,duration_ms=j.duration_ms,truncated=j.truncated) if j else None,warnings=warnings)
+            return CouncilOut(cohort=cohort.public() if cohort else None,config_snapshot=__import__('json').loads(row.config_snapshot),protocol_version=row.protocol_version,review_batches=[fields(x) for x in batches],peer_reviews=[fields(x) for x in reviews],collective_result=fields(collective),session_id=row.id,question=row.question,status=row.status,phase=row.phase,created_at=row.created_at,updated_at=row.updated_at,started_at=row.started_at,finished_at=row.finished_at,duration_ms=row.duration_ms,min_success=row.min_success,retry_of_session_id=row.retry_of_session_id,error_code=row.error_code,error_message=row.error_message,experts=[SlotOut(canonical_model_id=e.canonical_model_id,identity_source=e.identity_source,identity_confirmed=e.identity_confirmed,expert_slot=e.expert_slot,requested_provider=e.requested_provider,requested_model=e.requested_model,actual_provider=e.actual_provider,actual_model=e.actual_model,status=e.status,text=e.text,error_code=e.error_code,error_message=e.error_message,duration_ms=e.duration_ms,truncated=e.truncated) for e in ex],judge=JudgeOut(status=j.status,requested_provider=j.requested_provider,requested_model=j.requested_model,actual_provider=j.actual_provider,actual_model=j.actual_model,text=j.text,error_code=j.error_code,error_message=j.error_message,duration_ms=j.duration_ms,truncated=j.truncated) if j else None,warnings=warnings)
     @app.get('/api/council/{session_id}',response_model=CouncilOut)
     async def get_council(session_id:str):return await detail(session_id)
     @app.post('/api/council/{session_id}/retry',status_code=202,response_model=Accepted)

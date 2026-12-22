@@ -20,6 +20,7 @@ class JudgeOut(BaseModel): status:str; requested_provider:str; requested_model:s
 class CollectiveFields(BaseModel):
     protocol_version: int = 1
     config_snapshot: dict = Field(default_factory=dict)
+    cohort: dict | None = None
     review_batches: list[dict] = Field(default_factory=list)
     peer_reviews: list[dict] = Field(default_factory=list)
     collective_result: dict | None = None

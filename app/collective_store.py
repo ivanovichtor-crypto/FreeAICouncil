@@ -7,14 +7,17 @@ from .reviews import expected_pairs
 
 
 async def initialize(db, sid, settings):
-    for slot in settings.collective_participants:
+    from .cohort import session_slots
+    parent = await db.get(CouncilSession, sid)
+    slots = session_slots(parent, settings)
+    for slot in slots:
         db.add(ExpertResponse(session_id=sid, expert_slot=slot.name,
                              requested_provider=slot.provider, requested_model=slot.model))
     await db.flush()
     db.add(CollectiveResult(session_id=sid))
-    for slot in settings.collective_participants:
+    for slot in slots:
         db.add(ReviewBatch(session_id=sid, reviewer_slot=slot.name))
-    for reviewer, target in expected_pairs(settings.collective_participants):
+    for reviewer, target in expected_pairs(slots):
         db.add(PeerReview(session_id=sid, reviewer_slot=reviewer, target_slot=target))
 
 

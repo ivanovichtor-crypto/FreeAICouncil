@@ -11,6 +11,7 @@ from app.config import Settings
 from app.db import CouncilSession, ExpertResponse, JudgeResponse
 from app.main import TaskManager, create_app
 from app.orchestrator import Orchestrator
+from collective_fakes import configured
 from test_reliability import council, snapshot, assert_terminal
 
 
@@ -49,8 +50,7 @@ async def test_finalization_failure_is_logged(caplog):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reject", ["shutdown", "cancel"])
 async def test_registration_failure_settles_committed_session(tmp_path, monkeypatch, reject):
-    settings = Settings(_env_file=None, database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
-                        groq_api_key="test", openrouter_api_key="test", zai_api_key="test")
+    settings = configured(database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db")
     app = create_app(settings)
     async with app.router.lifespan_context(app):
         original = app.state.manager.register
@@ -118,11 +118,13 @@ async def test_shutdown_cancels_task_before_first_step(tmp_path):
 @pytest.mark.parametrize("phase", ["experts", "judge"])
 async def test_deadline_without_results_or_during_judge(council, phase):
     orch, sid = council
-    orch.s.council_budget = 0.3
+    orch.s.council_budget = 1.0 if phase == "judge" else 0.3
     orch.ai.mode = phase
     if phase == "experts":
         orch.sem = asyncio.Semaphore(0)
     await orch.run(sid)
+    if phase == "judge":
+        assert orch.ai.judge_entered.is_set(), "Deadline must occur during synthesis"
     row, experts, judge = await snapshot(orch, sid)
     assert row.error_code == "deadline_exceeded"
     assert row.status == ("failed" if phase == "experts" else "partial")
@@ -176,7 +178,7 @@ async def test_no_routes(council, monkeypatch):
     await orch.run(sid)
     row, experts, judge = await snapshot(orch, sid)
     assert row.status == "failed"
-    assert all(e.error_code == "provider_unavailable" for e in experts)
+    assert all(e.error_code == "route_evidence_unavailable" for e in experts)
     assert not orch.ai.calls
     assert_terminal(orch, row, experts, judge)
 

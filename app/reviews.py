@@ -47,8 +47,8 @@ def resolve_identity(provider: str, model: str,
 
 def expected_pairs(slots: Sequence[ModelSlot]) -> tuple[tuple[str, str], ...]:
     names = [slot.name for slot in slots]
-    if len(names) != 4 or len(set(names)) != 4:
-        raise ValueError("collective protocol requires four unique slots")
+    if len(names) not in (3, 4) or len(set(names)) != len(names):
+        raise ValueError("collective protocol requires three or four unique slots")
     return tuple((a, b) for a in names for b in names if a != b)
 
 
@@ -168,7 +168,7 @@ def evaluate(slots: Sequence[ModelSlot], answers: Mapping[str, ModelIdentity],
             exact_scores[name] = median(values)
         candidates.append(CandidateEvaluation(
             name, float(exact_scores[name]) if eligible else None,
-            len(values), disqualified=name in disqualified))
+            len(values), expected=len(names) - 1, disqualified=name in disqualified))
     eligible = [c for c in candidates if c.score is not None]
     winner, reason, tied = None, "insufficient_coverage", ()
     if eligible:

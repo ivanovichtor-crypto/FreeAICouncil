@@ -30,7 +30,8 @@ def test_primary_route_inventory_and_cloudflare_model_change():
     assert slots["cloudflare_expert"].routes == (
         ModelRoute("cloudflare", "@cf/openai/gpt-oss-120b",
                    "cloudflare_api_token", "cloudflare_account_id"),
-        ModelRoute("kilo", "kilo-auto/free", "kilo_api_key", keyless=True),
+        ModelRoute("kilo", "kilo-auto/free", "kilo_api_key",
+                   keyless=True, dynamic=True),
     )
     assert slots["zai_expert"].routes == (
         ModelRoute("zai", "glm-4.7-flash", "zai_api_key"),
@@ -75,6 +76,8 @@ def test_catalog_and_ratings_default_empty():
     settings = Settings(_env_file=None)
     assert settings.model_identity_catalog == ()
     assert settings.capability_ratings == ()
+    assert settings.model_route_capabilities == ()
+    assert settings.model_capabilities == ()
 
 
 def test_fallback_is_still_one_slot_and_runtime_is_unchanged():
@@ -87,3 +90,9 @@ def test_fallback_is_still_one_slot_and_runtime_is_unchanged():
     assert participants[3].routes == settings.judge.routes
     assert len(settings.experts) == 3
     assert settings.judge.name == "judge"
+    dynamic_routes = [
+        (route.provider, route.model)
+        for participant in participants for route in participant.routes
+        if route.dynamic
+    ]
+    assert dynamic_routes == [("kilo", "kilo-auto/free")]

@@ -1,22 +1,68 @@
 import asyncio
 import json
+from datetime import datetime, timezone
+
+from app import fingerprint as route_fingerprint
 from app.ai import AIResult, AIError
-from app.config import Settings, ModelIdentityEntry, ModelCapabilities
+from app.config import (
+    InputCalibrationEvidence,
+    ModelIdentityEntry,
+    ModelRouteCapabilities,
+    ReportedIdentityEvidence,
+    Settings,
+)
 from app.peer_review import REVIEW_SYSTEM, SYNTHESIS_SYSTEM
+
+FIXTURE_OBSERVED_AT = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
 def configured(**kwargs):
     options=dict(_env_file=None, groq_api_key='test', openrouter_api_key='test',
                  cloudflare_api_token='test', cloudflare_account_id='test', zai_api_key='test')
     options.update(kwargs)
-    s = Settings(**options)
-    # Explicit synthetic identities/capacities, not claims about real providers.
-    routes = { (r.provider, r.model): r for slot in s.collective_participants for r in slot.routes }
+    base = Settings(**options)
+    # Explicit synthetic identities/capacities/evidence, not claims about real providers.
+    routes = { (r.provider, r.model): r for slot in base.collective_participants for r in slot.routes }
     ids = {key: 'fixture-' + str(i) for i,key in enumerate(routes)}
-    s.model_identity_catalog = tuple(ModelIdentityEntry(provider=p, model=m, canonical_id=ids[p,m], source='fixture') for p,m in routes)
-    s.model_capabilities = tuple(ModelCapabilities(canonical_model_id=i, context_window=1000000,
-        max_output_tokens=10000, source='fixture', estimation_source='fixture UTF8/framing bound', framing_tokens=64) for i in ids.values())
-    return s
+    probe_suite = route_fingerprint.current_probe_suite_version()
+
+    def fingerprint_for(provider, model):
+        return base.configuration_fingerprint_for(routes[provider, model])
+
+    options['model_identity_catalog'] = tuple(
+        ModelIdentityEntry(provider=p, model=m, canonical_id=ids[p,m], source='fixture')
+        for p,m in routes
+    )
+    options['model_route_capabilities'] = tuple(
+        ModelRouteCapabilities(
+            provider=p,
+            model=m,
+            context_window=1000000,
+            max_output_tokens=10000,
+            source='fixture capability evidence',
+            reported_identities=(
+                ReportedIdentityEvidence(
+                    provider=p,
+                    model=m,
+                    evidence_kind='live_verified',
+                    source='fixture live identity evidence',
+                    observed_at=FIXTURE_OBSERVED_AT,
+                    configuration_fingerprint=fingerprint_for(p, m),
+                    probe_suite_version=probe_suite,
+                ),
+            ),
+            input_calibration=InputCalibrationEvidence(
+                allowance_tokens=64,
+                source='fixture UTF8/framing bound',
+                observed_at=FIXTURE_OBSERVED_AT,
+                configuration_fingerprint=fingerprint_for(p, m),
+                probe_suite_version=probe_suite,
+            ),
+        )
+        for (p,m), route in routes.items()
+        if not route.dynamic
+    )
+    return Settings(**options)
 
 
 class CollectiveFake:

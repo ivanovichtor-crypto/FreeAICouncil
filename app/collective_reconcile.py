@@ -8,8 +8,19 @@ from .reviews import ModelIdentity, Review, ReviewEvidence, evaluate
 
 async def reconcile(db, sid, settings):
     answers = list((await db.scalars(select(ExpertResponse).where(ExpertResponse.session_id==sid))).all())
-    identities = {a.expert_slot: ModelIdentity(a.canonical_model_id,a.identity_source)
-                  if a.identity_confirmed else ModelIdentity() for a in answers if a.status=='succeeded'}
+    parent=await db.get(CouncilSession,sid)
+    from .cohort import load, session_slots
+    cohort = load(parent.config_snapshot)
+    bindings = {p.slot.name: p.canonical_id for p in cohort.participants} if cohort else None
+
+    def admitted_identity(slot, row):
+        if (not row.identity_confirmed
+                or (bindings is not None and bindings.get(slot) != row.canonical_model_id)):
+            return ModelIdentity()
+        return ModelIdentity(row.canonical_model_id, row.identity_source)
+
+    identities = {a.expert_slot: admitted_identity(a.expert_slot, a)
+                  for a in answers if a.status=='succeeded'}
     batches = {b.reviewer_slot:b for b in (await db.scalars(select(ReviewBatch).where(ReviewBatch.session_id==sid))).all()}
     rows = list((await db.scalars(select(PeerReview).where(PeerReview.session_id==sid))).all())
     evidence=[]
@@ -23,10 +34,9 @@ async def reconcile(db, sid, settings):
             correctness=row.correctness,reasoning=row.reasoning,completeness=row.completeness,
             instruction_adherence=row.instruction_adherence,rationale=row.rationale,
             errors=json.loads(row.errors or '[]'),recommendations=json.loads(row.recommendations or '[]'))))
-        identity=ModelIdentity(batch.canonical_model_id,batch.identity_source) if batch.identity_confirmed else ModelIdentity()
+        identity=admitted_identity(row.reviewer_slot, batch)
         evidence.append(ReviewEvidence(review,identity))
-    parent=await db.get(CouncilSession,sid)
-    evaluation=evaluate(settings.collective_participants,identities,evidence,settings.capability_ratings,parent.task_type)
+    evaluation=evaluate(session_slots(parent, settings),identities,evidence,settings.capability_ratings,parent.task_type)
     rejected={(r,t):reason for r,t,reason in evaluation.rejected}
     for row in rows:
         batch = batches.get(row.reviewer_slot)

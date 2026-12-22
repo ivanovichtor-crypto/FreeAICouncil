@@ -81,10 +81,13 @@ async def test_statuses(flow,mode,expected):
 
 @pytest.mark.asyncio
 async def test_unknown_capacity_blocks_before_ai(flow):
-    app,c,ai=flow;app.state.settings.model_capabilities=()
-    _,data=await finish(c)
-    assert data['status']=='failed' and not ai.calls
-    assert all(e['error_code']=='context_budget_exceeded' for e in data['experts'])
+    app,c,ai=flow;app.state.settings.model_route_capabilities=()
+    response=await c.post('/api/council',json={'question':'Q'})
+    assert response.status_code==503
+    assert response.json()['detail']['code']=='insufficient_route_evidence'
+    assert not ai.calls
+    async with app.state.sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(CouncilSession))==0
 
 
 @pytest.mark.asyncio

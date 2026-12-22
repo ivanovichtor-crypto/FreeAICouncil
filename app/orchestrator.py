@@ -24,6 +24,15 @@ EXPERT_SYSTEM = (
 )
 
 
+def generation_system(slot_name, generation_output_tokens):
+    return (
+        EXPERT_SYSTEM + f' Работай независимо как участник {slot_name}. '
+        f'Ответь непосредственно на вопрос; максимум {generation_output_tokens} '
+        'выходных токенов. Для программирования предоставляй согласованный код; '
+        'не выдумывай результаты тестов.'
+    )
+
+
 
 class Orchestrator:
     def __init__(self, settings, sessions, ai, semaphore):
@@ -232,13 +241,13 @@ class Orchestrator:
         from .collective_ai import CollectiveAI
         from .collective_db import CollectiveResult, ReviewBatch, PeerReview
         from .collective_store import update, read, metadata, save_review
-        from .peer_review import blind_package, parse_package, REVIEW_SYSTEM, SYNTHESIS_SYSTEM
+        from .peer_review import blind_package, parse_package, review_system, synthesis_system
         from .reviews import ModelIdentity, ReviewEvidence, evaluate
         import json
 
         settle = self._settle_checked
 
-        slots = self.s.collective_participants
+        from .cohort import load, session_slots
         async with self.sessions() as db:
             row = await db.get(CouncilSession, sid)
             if row is None or row.status != 'pending':
@@ -247,8 +256,11 @@ class Orchestrator:
                 raise AIError('legacy_execution_disabled', 'Historical sessions cannot be executed')
             row.status, row.phase, row.started_at = 'running', 'generation', utcnow()
             question, task_type = row.question, row.task_type
+            cohort = load(row.config_snapshot)
+            slots = session_slots(row, self.s)
             await db.commit()
-        dispatch = CollectiveAI(self.s, self.ai, self.sem)
+        dispatch = (CollectiveAI(self.s, self.ai, self.sem, cohort=cohort)
+                    if cohort is not None else CollectiveAI(self.s, self.ai, self.sem))
         answers, identities, evidence = {}, {}, []
 
         def identity(result):
@@ -300,10 +312,7 @@ class Orchestrator:
                 await update(self.sessions, ExpertResponse, sid, slot.name, status='running', started_at=utcnow())
                 routes = self.s.available_routes(slot)
                 async with asyncio.timeout(self._remaining(t + self.s.expert_budget)):
-                    system = (EXPERT_SYSTEM + f' Работай независимо как участник {slot.name}. '
-                              f'Ответь непосредственно на вопрос; максимум {self.s.generation_output_tokens} '
-                              'выходных токенов. Для программирования предоставляй согласованный код; '
-                              'не выдумывай результаты тестов.')
+                    system = generation_system(slot.name, self.s.generation_output_tokens)
                     async def received(result):
                         async def save():
                             if not result.text.strip():
@@ -328,7 +337,8 @@ class Orchestrator:
                             if slot.name not in answers:
                                 answers[slot.name], identities[slot.name] = recovered
                     await dispatch.generate(routes, 'generation', system, question,
-                                            self.s.generation_output_tokens, on_received=received)
+                                            self.s.generation_output_tokens, on_received=received,
+                                            participant=slot.name)
             except asyncio.CancelledError:
                 raise
             except SQLAlchemyError:
@@ -374,7 +384,8 @@ class Orchestrator:
                         saved_batches.add(slot.name)
                 async with asyncio.timeout(self.s.expert_budget):
                     await dispatch.generate(self.s.available_routes(slot), 'peer_review',
-                                            REVIEW_SYSTEM, prompt, self.s.review_output_tokens, on_received=received)
+                                            review_system(), prompt, self.s.review_output_tokens,
+                                            on_received=received, participant=slot.name)
             except asyncio.CancelledError:
                 raise
             except SQLAlchemyError:
@@ -440,8 +451,9 @@ class Orchestrator:
             async with asyncio.timeout(self.s.judge_budget):
                 result = await isolated_dispatch(
                     lambda: dispatch.generate(self.s.available_routes(slot), 'synthesis',
-                                              SYNTHESIS_SYSTEM, prompt, self.s.synthesis_output_tokens,
-                                              winner=winner, on_received=received),
+                                              synthesis_system(), prompt, self.s.synthesis_output_tokens,
+                                              winner=winner, on_received=received,
+                                              participant=slot.name),
                     f'{sid}-synthesis')
             if isinstance(result, asyncio.CancelledError):
                 # A saved result remains durable even if later accounting was cancelled.

@@ -94,12 +94,19 @@ async def test_adapter_fallback_metadata_without_network(monkeypatch):
     calls = []
     class Client:
         def __init__(self, *args, **kwargs):
-            pass
+            self._client = None
         async def __aenter__(self):
+            self._client = SimpleNamespace(event_hooks={'request': [], 'response': []})
             return self
         async def __aexit__(self, *args):
             pass
         async def chat(self, messages, **kwargs):
+            request_hooks = self._client.event_hooks['request']
+            assert len(request_hooks) == 1
+            request = SimpleNamespace(
+                method='POST', url=SimpleNamespace(path='/chat/completions'))
+            for hook in request_hooks:
+                await hook(request)
             calls.append(kwargs['model'])
             if len(calls) == 1:
                 raise TimeoutError()

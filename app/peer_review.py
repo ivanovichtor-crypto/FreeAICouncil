@@ -26,6 +26,16 @@ SYNTHESIS_SYSTEM = (
 )
 
 
+def review_system():
+    """Return the review system template used by collective dispatch."""
+    return REVIEW_SYSTEM
+
+
+def synthesis_system():
+    """Return the synthesis system template used by collective dispatch."""
+    return SYNTHESIS_SYSTEM
+
+
 def blind_package(question, answers, reviewer):
     items = [(secrets.token_hex(12), slot, text) for slot, text in answers.items() if slot != reviewer]
     SystemRandom().shuffle(items)

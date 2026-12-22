@@ -14,7 +14,7 @@ from test_reliability import council, snapshot, saved_expert, assert_terminal
 async def test_finalization_recovers_after_database_returns(council, monkeypatch, caplog, cause):
     orch, sid = council
     if cause == "deadline":
-        orch.s.council_budget = 0.3
+        orch.s.council_budget = 1.0
     if cause == "all_fail":
         from app.ai import AIError
         generate = orch.ai.generate

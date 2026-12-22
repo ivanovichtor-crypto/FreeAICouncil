@@ -64,9 +64,12 @@ async def persist_selection(db, sid, evaluation):
 
 def equivalent(left, right):
     """Compare stored JSON independent of participant/evidence iteration order."""
-    def normalized(value):
+    def normalized(value, collection=True):
         if isinstance(value, list):
-            return sorted((normalized(v) for v in value), key=repr)
+            items = [normalized(v, False) for v in value]
+            # Outer evidence collections are unordered, but reviewer/target
+            # positions inside directed pairs and rejection triples are not.
+            return sorted(items, key=repr) if collection else items
         if isinstance(value, dict):
             return {k: normalized(v) for k, v in value.items()}
         return value
@@ -93,10 +96,19 @@ async def recover_session(db, sid, settings):
         snapshot_slots = json.loads(parent.config_snapshot).get('slots')
     except (TypeError, ValueError, AttributeError):
         snapshot_slots = None
-    matches = (isinstance(snapshot_slots, list) and len(snapshot_slots) == 4
+    from .cohort import load
+    try:
+        cohort = load(parent.config_snapshot)
+    except (TypeError, ValueError):
+        cohort = None
+        names = []  # A malformed new snapshot must never fall back to legacy.
+    if cohort is not None:
+        names = [slot.name for slot in cohort.slots]
+    expected_count = len(names) if cohort is not None else 4
+    matches = (isinstance(snapshot_slots, list) and len(snapshot_slots) == expected_count
                and all(isinstance(s, str) for s in snapshot_slots)
-               and len(set(snapshot_slots)) == 4 and set(snapshot_slots) == set(names)
-               and len(answers) == 4 and {a.expert_slot for a in answers} == set(names))
+               and len(set(snapshot_slots)) == expected_count and set(snapshot_slots) == set(names)
+               and len(answers) == expected_count and {a.expert_slot for a in answers} == set(names))
     saved = selection_complete(result)
     evaluation = await reconcile(db, sid, settings) if matches else None
     conflict = False

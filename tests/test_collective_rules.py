@@ -33,7 +33,8 @@ def rating(name, value, **kwargs):
 def test_twelve_unique_directed_pairs_no_diagonal():
     assert set(expected_pairs(SLOTS)) == set(permutations("ABCD", 2))
     assert len(expected_pairs(SLOTS)) == 12
-    for slots in (SLOTS[:3], SLOTS + SLOTS[:1], SLOTS[:3] + SLOTS[:1]):
+    assert len(expected_pairs(SLOTS[:3])) == 6
+    for slots in (SLOTS[:2], SLOTS + SLOTS[:1], SLOTS[:3] + SLOTS[:1]):
         with pytest.raises(ValueError):
             expected_pairs(slots)
 
