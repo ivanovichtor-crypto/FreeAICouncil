@@ -1,15 +1,18 @@
-"""Administrative CLI for Stage 6.8 route qualification evidence.
+"""Administrative CLI for Stage 6.8 route qualification evidence and Stage 6.9
+import of successful reports into route configuration.
 
-The CLI is deliberately outside the council lifecycle: list and dry-run make no
-network calls, probe requires an explicit --live flag, and output reports can
-only be written inside the confined qualification-reports/ directory.  It never
-activates a route, edits .env or changes Settings.
+The CLI is deliberately outside the council lifecycle: list, dry-run and import
+previews make no network calls, probe requires an explicit --live flag, and
+output reports can only be written inside the confined qualification-reports/
+directory.  Only the ``import`` command may edit the target .env file, and only
+after interactive confirmation or an explicit --apply flag.
 """
 import argparse
 import asyncio
 import json
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 from pydantic import ValidationError
 
@@ -17,6 +20,15 @@ from app import fingerprint as route_fingerprint
 from app.ai import FreeLMClient
 from app.config import Settings
 
+from .importer import (
+    DEFAULT_CONFIG_PATH,
+    ReportImportError,
+    apply_import_plan,
+    build_import_plan,
+    import_payload,
+    load_report,
+    preview_text,
+)
 from .inventory import (
     RouteSelectionError,
     build_inventory,
@@ -246,6 +258,35 @@ def build_parser():
         "schema",
         help="print the strict JSON report schema (no network)",
     )
+    importer = subparsers.add_parser(
+        "import",
+        help=(
+            "preview or apply a successful qualification report to route "
+            "configuration (.env)"
+        ),
+    )
+    importer.add_argument(
+        "report_path",
+        nargs="?",
+        help="JSON qualification report path",
+    )
+    importer.add_argument(
+        "--report",
+        action=_UniqueValueAction,
+        help="JSON qualification report path (alternative to positional path)",
+    )
+    importer.add_argument(
+        "--apply",
+        action=_UniqueFlagAction,
+        help="apply without interactive confirmation",
+    )
+    importer.add_argument(
+        "--config",
+        "--env-file",
+        action=_UniqueValueAction,
+        dest="config",
+        help="configuration file to update (default: .env)",
+    )
 
     for command, help_text in (
         (
@@ -312,6 +353,118 @@ def _run_dry_run(settings, args):
     except (OutputPathError, OSError) as exc:
         raise CliUsageError(_output_error_message(exc)) from exc
     _print_json(_dry_run_payload(settings, entry, output_path, args.overwrite))
+    return 0
+
+
+def _import_report_path(args):
+    if args.report_path is not None and args.report is not None:
+        raise CliUsageError(
+            "use either positional report path or --report, not both"
+        )
+    path = args.report_path if args.report_path is not None else args.report
+    if path is None or not str(path).strip():
+        raise CliUsageError("import requires one JSON qualification report path")
+    return Path(path)
+
+
+def _import_config_path(args):
+    if args.config is None:
+        return DEFAULT_CONFIG_PATH
+    if not str(args.config).strip():
+        raise CliUsageError("--config must not be blank")
+    return Path(args.config)
+
+
+def _import_settings_or_error(injected_settings, config_path):
+    if injected_settings is not None:
+        return injected_settings
+    if config_path != DEFAULT_CONFIG_PATH:
+        if not config_path.exists():
+            raise CliError("configuration file does not exist")
+        if not config_path.is_file():
+            raise CliError("configuration path is not a regular file")
+    try:
+        if config_path == DEFAULT_CONFIG_PATH:
+            return Settings()
+        return Settings(_env_file=config_path)
+    except Exception as exc:
+        raise CliError(
+            f"configuration could not be loaded ({type(exc).__name__})"
+        ) from exc
+
+
+def _import_plan_or_error(report, settings):
+    try:
+        return build_import_plan(report, settings)
+    except ReportImportError as exc:
+        raise CliError(str(exc)) from exc
+
+
+def _apply_import_or_error(plan, config_path):
+    try:
+        return apply_import_plan(plan, config_path)
+    except ReportImportError as exc:
+        raise CliError(str(exc)) from exc
+
+
+def _run_import(args, injected_settings):
+    report_path = _import_report_path(args)
+    config_path = _import_config_path(args)
+    try:
+        report = load_report(report_path)
+    except ReportImportError as exc:
+        raise CliError(str(exc)) from exc
+    current = _import_settings_or_error(injected_settings, config_path)
+    plan = _import_plan_or_error(report, current)
+
+    if args.apply:
+        fresh = (
+            current
+            if injected_settings is not None
+            else _import_settings_or_error(None, config_path)
+        )
+        plan = _import_plan_or_error(report, fresh)
+        if plan.changes:
+            print(
+                preview_text(
+                    plan, report_path=report_path, config_path=config_path
+                ),
+                file=sys.stderr,
+            )
+        applied = _apply_import_or_error(plan, config_path)
+    elif not plan.changes:
+        applied = False
+    else:
+        print(
+            preview_text(
+                plan, report_path=report_path, config_path=config_path
+            ),
+            file=sys.stderr,
+        )
+        print("Apply these changes? [y/N]: ", file=sys.stderr, end="", flush=True)
+        try:
+            answer = input()
+        except (EOFError, OSError):
+            answer = ""
+        if answer.strip().lower() in ("y", "yes"):
+            fresh = (
+                current
+                if injected_settings is not None
+                else _import_settings_or_error(None, config_path)
+            )
+            plan = _import_plan_or_error(report, fresh)
+            applied = _apply_import_or_error(plan, config_path)
+        else:
+            applied = False
+
+    _print_json(
+        import_payload(
+            plan,
+            report_path=report_path,
+            config_path=config_path,
+            applied=applied,
+        )
+    )
     return 0
 
 
@@ -394,6 +547,8 @@ def main(argv=None, *, settings=None, client_factory=None, now=None):
         if args.command == "schema":
             _print_json(report_schema())
             return 0
+        if args.command == "import":
+            return _run_import(args, settings)
         configured = _settings_or_error(settings)
         if args.command == "list":
             return _run_list(configured)
