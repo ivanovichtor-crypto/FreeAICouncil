@@ -7,7 +7,11 @@ remain useful semantic labels, while a digest of the normalized source of the
 narrow prompt, request, review, FreeLM and provider-adapter contract modules
 also invalidates evidence when covered implementation source changes without
 a manual bump. The source manifest contains only code modules, never local
-configuration, user data or generated content.
+configuration, user data or generated content. Runtime identity catalogs,
+capability values/evidence text, API credentials and installed provider
+responses are configuration/evidence identity, not implementation
+fingerprint inputs; they are intentionally excluded here and handled by the
+qualification report's runtime provenance and validation contracts.
 """
 from __future__ import annotations
 
@@ -54,6 +58,9 @@ CONTRACT_MODULE_DEPENDENCIES = (
     "app.fingerprint",
     "app.ai",
     "app.peer_review",
+    "app.qualification.models",
+    "app.qualification.probe_suite",
+    "app.qualification.runner",
     "app.reviews",
     "freelm",
     "freelm._backoff",
@@ -78,12 +85,25 @@ CONTRACT_MODULE_DEPENDENCIES = (
 # covered; unrelated finalization/storage methods are intentionally excluded.
 # Selectors resolve AST nodes in normalized module source, not Python objects.
 CONTRACT_SOURCE_SLICES = (
+    ("app.budget", "BudgetError"),
+    ("app.budget", "InputEstimate"),
+    ("app.budget", "estimate_input"),
+    ("app.budget", "evidence"),
+    ("app.budget", "integer"),
     ("app.config", "InputCalibrationEvidence"),
     ("app.config", "ModelIdentityEntry"),
+    ("app.config", "ModelRoute"),
     ("app.config", "ModelRouteCapabilities"),
     ("app.config", "ModelSlot"),
     ("app.config", "NonBlank"),
     ("app.config", "ReportedIdentityEvidence"),
+    ("app.config", "Settings._catalog_identity"),
+    ("app.config", "Settings.collective_participants"),
+    ("app.config", "Settings.confirmed_canonical_id"),
+    ("app.config", "Settings.configuration_fingerprint_for"),
+    ("app.config", "Settings.experts"),
+    ("app.config", "Settings.judge"),
+    ("app.config", "Settings.route_capability_for"),
     ("app.config", "_parse_timestamp"),
     ("app.orchestrator", "EXPERT_SYSTEM"),
     ("app.orchestrator", "generation_system"),

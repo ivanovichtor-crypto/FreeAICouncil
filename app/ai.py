@@ -1,5 +1,6 @@
 
 import asyncio
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol
@@ -25,6 +26,46 @@ class AIResult:
     completion_tokens: int | None = None
     total_tokens: int | None = None
     usage_source: str = "unavailable"
+    latency_ms: float | None = None
+    finish_reason: str | None = None
+    http_status: int | None = None
+    usage_details: dict | None = None
+
+
+_SAFE_USAGE_DETAIL_FIELDS = {
+    "prompt_tokens_details": frozenset({"cached_tokens", "audio_tokens"}),
+    "completion_tokens_details": frozenset({
+        "audio_tokens",
+        "reasoning_tokens",
+        "accepted_prediction_tokens",
+        "rejected_prediction_tokens",
+    }),
+}
+
+
+def safe_usage_details(value) -> dict:
+    """Keep only documented, nonnegative-integer usage detail metadata.
+
+    Provider responses may contain arbitrary extra keys.  Only an explicit
+    allowlist with an expected type is ever persisted in diagnostics.
+    """
+    if not isinstance(value, Mapping):
+        return {}
+    result = {}
+    for detail_name, allowed_fields in _SAFE_USAGE_DETAIL_FIELDS.items():
+        details = value.get(detail_name)
+        if not isinstance(details, Mapping):
+            continue
+        safe = {}
+        for field in allowed_fields:
+            if field not in details:
+                continue
+            item = details[field]
+            if type(item) is int and item >= 0:
+                safe[field] = item
+        if safe:
+            result[detail_name] = safe
+    return result
 
 
 def response_metadata(response, route, catalog):
@@ -61,6 +102,8 @@ def response_metadata(response, route, catalog):
                 and not (all(k in usage for k in names)
                          and usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"])):
             metadata.update({k: usage.get(k) for k in names})
+            details = safe_usage_details(usage)
+            metadata["usage_details"] = details or None
             metadata["usage_source"] = "provider_response"
         else:
             metadata["usage_source"] = "invalid"
@@ -74,12 +117,18 @@ class AIError(Exception):
         message="AI provider request failed",
         *,
         dispatched=None,
+        provider_status=None,
     ):
         self.code = code
         self.message = message
         # None is unknown and therefore charged conservatively. False is set
         # only for failures proven to occur before the provider request begins.
         self.dispatched = dispatched
+        self.provider_status = (
+            provider_status
+            if type(provider_status) is int and provider_status >= 0
+            else None
+        )
         super().__init__(message)
 
 
@@ -128,6 +177,29 @@ class FreeLMClient:
 
     def __init__(self):
         self.provider_classes = None
+
+    async def probe(self, route, settings, system, prompt, max_tokens):
+        """Run one Stage 6.8 diagnostic attempt through the pinned adapter.
+
+        This is not council dispatch: it performs exactly one route with no
+        fallback, retry, qualification or budget policy. The qualification CLI
+        is the only intended caller.
+        """
+        try:
+            return await self._try_route(
+                route, settings, system, prompt, max_tokens
+            )
+        except AIError:
+            raise
+        except Exception as exc:
+            # FreeLM may raise NoProvidersAvailable after a provider HTTP
+            # error. Normalize it exactly like the application transport
+            # boundary does, retaining only the status/classification.
+            raise AIError(
+                self._classify_error(exc),
+                "AI provider request failed",
+                provider_status=self._provider_status(exc),
+            ) from exc
 
     def _load_providers(self):
         if self.provider_classes is None:
@@ -264,6 +336,41 @@ class FreeLMClient:
 
         return classify_single(exc) or "provider_error"
 
+    @staticmethod
+    def _provider_status(exc):
+        """Best-effort HTTP status for diagnostics; never expose response text."""
+
+        def status_of(error):
+            value = getattr(error, "status", None)
+            return value if type(value) is int and value >= 0 else None
+
+        status = status_of(exc)
+        if status is not None:
+            return status
+        attempts = getattr(exc, "attempts", None)
+        if isinstance(attempts, (list, tuple)):
+            for _, nested in reversed(attempts):
+                status = status_of(nested)
+                if status is not None:
+                    return status
+        return None
+
+    @staticmethod
+    def _register_response_observer(http_client, hook):
+        """Observe the HTTP status without changing dispatch or failing a call."""
+        try:
+            event_hooks = getattr(http_client, "event_hooks", None)
+            if not isinstance(event_hooks, Mapping):
+                return False
+            response_hooks = event_hooks["response"]
+            append = getattr(response_hooks, "append", None)
+            if not callable(append):
+                return False
+            append(hook)
+            return hook in event_hooks["response"]
+        except Exception:
+            return False
+
     async def _try_route(
         self,
         route,
@@ -273,12 +380,25 @@ class FreeLMClient:
         max_tokens,
     ):
         dispatched = False
+        http_status = None
 
         async def observe_chat_post(request):
             nonlocal dispatched
             if (request.method == "POST"
                     and request.url.path.endswith("/chat/completions")):
                 dispatched = True
+
+        async def observe_chat_response(response):
+            nonlocal http_status
+            request = getattr(response, "request", None)
+            if (request is not None
+                    and getattr(request, "method", None) == "POST"
+                    and getattr(getattr(request, "url", None), "path", "").endswith(
+                        "/chat/completions"
+                    )):
+                status = getattr(response, "status_code", None)
+                if type(status) is int:
+                    http_status = status
 
         try:
             from freelm import AsyncFreeLLM
@@ -302,6 +422,9 @@ class FreeLMClient:
                 # hook is a pre-dispatch failure, never a silent best effort.
                 http_client = getattr(client, "_client", None)
                 self._register_request_hook(http_client, observe_chat_post)
+                # Status is diagnostic metadata only; a missing response hook
+                # must not change dispatch or accounting behavior.
+                self._register_response_observer(http_client, observe_chat_response)
                 response = await client.chat(
                     request_messages(system, prompt),
                     **request_parameters(route, max_tokens),
@@ -313,22 +436,29 @@ class FreeLMClient:
                 exc._budget_pre_dispatch = True
             raise
         except Exception as exc:
+            provider_status = self._provider_status(exc)
             if dispatched:
                 # Once the chat POST hook fired, never let an exception weaken
                 # accounting by claiming it was a pre-dispatch failure.
-                if isinstance(exc, AIError) and exc.dispatched is False:
-                    exc.dispatched = None
+                if isinstance(exc, AIError):
+                    if exc.dispatched is False:
+                        exc.dispatched = None
+                    if exc.provider_status is None:
+                        exc.provider_status = provider_status
                 raise
             # The hook is the actual transport boundary. No POST was observed,
             # so this is a proven pre-dispatch failure regardless of any stale
             # dispatched flag on an exception raised during preparation.
             if isinstance(exc, AIError):
                 exc.dispatched = False
+                if exc.provider_status is None:
+                    exc.provider_status = provider_status
                 raise
             raise AIError(
                 self._classify_error(exc),
                 "AI provider request failed",
                 dispatched=False,
+                provider_status=provider_status,
             ) from exc
 
         answer = (response.text or "").strip()
@@ -337,12 +467,27 @@ class FreeLMClient:
             raise AIError(
                 "empty_response",
                 "Provider returned an empty response",
+                provider_status=http_status,
             )
+
+        choices = getattr(response, "choices", None)
+        finish_reason = None
+        if isinstance(choices, (list, tuple)) and choices:
+            candidate = getattr(choices[0], "finish_reason", None)
+            if isinstance(candidate, str) and candidate.strip():
+                finish_reason = candidate
+        latency_ms = getattr(response, "latency_ms", None)
+        if (type(latency_ms) not in (int, float)
+                or not math.isfinite(float(latency_ms))):
+            latency_ms = None
 
         return AIResult(
             text=answer,
             provider=getattr(response, "provider", None) or route.provider,
             model=getattr(response, "model", None) or route.model,
+            latency_ms=latency_ms,
+            finish_reason=finish_reason,
+            http_status=http_status,
             **response_metadata(response, route, settings.model_identity_catalog),
         )
 
@@ -380,6 +525,7 @@ class FreeLMClient:
                 last_error = AIError(
                     self._classify_error(exc),
                     "AI provider request failed",
+                    provider_status=self._provider_status(exc),
                 )
 
         if last_error:

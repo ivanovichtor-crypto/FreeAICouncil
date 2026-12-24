@@ -15,3 +15,5 @@ pytest-of-*/
 # SQLite temporary files
 *.db-shm
 *.db-wal
+# Local Stage 6.8 qualification evidence reports
+qualification-reports/

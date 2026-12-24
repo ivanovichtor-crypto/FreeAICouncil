@@ -116,13 +116,34 @@ async def test_shutdown_cancels_task_before_first_step(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["experts", "judge"])
-async def test_deadline_without_results_or_during_judge(council, phase):
+async def test_deadline_without_results_or_during_judge(
+    council, phase, monkeypatch
+):
     orch, sid = council
     orch.s.council_budget = 1.0 if phase == "judge" else 0.3
     orch.ai.mode = phase
     if phase == "experts":
         orch.sem = asyncio.Semaphore(0)
-    await orch.run(sid)
+        await orch.run(sid)
+    else:
+        loop = asyncio.get_running_loop()
+        original_loop_time = loop.time
+        start_time = original_loop_time()
+        clock = {"now": start_time}
+        monkeypatch.setattr(loop, "time", lambda: clock["now"])
+
+        async def advance_clock_after_judge_entered():
+            await orch.ai.judge_entered.wait()
+            clock["now"] += orch.s.council_budget + 1.0
+
+        advancer = asyncio.create_task(advance_clock_after_judge_entered())
+        try:
+            await orch.run(sid)
+        finally:
+            advancer.cancel()
+            await asyncio.gather(advancer, return_exceptions=True)
+            monkeypatch.setattr(loop, "time", original_loop_time)
+        assert clock["now"] > start_time
     if phase == "judge":
         assert orch.ai.judge_entered.is_set(), "Deadline must occur during synthesis"
     row, experts, judge = await snapshot(orch, sid)

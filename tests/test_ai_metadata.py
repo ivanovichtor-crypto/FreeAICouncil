@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from importlib.metadata import version
 
@@ -6,7 +7,7 @@ from pydantic import ValidationError
 from freelm import Usage
 from freelm.providers.groq import Groq
 
-from app.ai import AIResult, FreeLMClient, response_metadata
+from app.ai import AIResult, FreeLMClient, response_metadata, safe_usage_details
 from app.config import ModelRoute, ModelIdentityEntry, ModelCapabilities, Settings
 
 ROUTE = ModelRoute('groq', 'requested')
@@ -66,6 +67,74 @@ def test_partial_usage_not_invented():
     assert meta['prompt_tokens'] == 3
     assert meta['completion_tokens'] is None
     assert meta['total_tokens'] is None
+
+
+def test_usage_details_allowlist_drops_arbitrary_provider_metadata():
+    raw_usage = {
+        'prompt_tokens': 10,
+        'completion_tokens': 5,
+        'total_tokens': 15,
+        'prompt_tokens_details': {
+            'cached_tokens': 3,
+            'audio_tokens': 0,
+            'authorization': 'Bearer SECRET_PROMPT_HEADER',
+            'unknown': 'SECRET_PROMPT_FIELD',
+        },
+        'completion_tokens_details': {
+            'audio_tokens': 1,
+            'reasoning_tokens': 2,
+            'accepted_prediction_tokens': 1,
+            'rejected_prediction_tokens': 0,
+            'api_key': 'SECRET_COMPLETION_KEY',
+            'headers': {'Authorization': 'Bearer SECRET_INNER_HEADER'},
+        },
+        'authorization': 'Bearer SECRET_TOP_HEADER',
+        'api_key': 'SECRET_TOP_KEY',
+        'cookies': {'session': 'SECRET_COOKIE'},
+        'password': 'SECRET_PASSWORD',
+        'headers': {'Cookie': 'SECRET_NESTED_COOKIE'},
+        'unknown': {'nested': 'SECRET_UNKNOWN_OBJECT'},
+        'token': 99,
+    }
+    meta = response_metadata(
+        SimpleNamespace(provider='groq', raw={'model': 'actual', 'usage': raw_usage}),
+        ROUTE,
+        (),
+    )
+    assert meta['usage_source'] == 'provider_response'
+    assert meta['usage_details'] == {
+        'prompt_tokens_details': {'cached_tokens': 3, 'audio_tokens': 0},
+        'completion_tokens_details': {
+            'audio_tokens': 1,
+            'reasoning_tokens': 2,
+            'accepted_prediction_tokens': 1,
+            'rejected_prediction_tokens': 0,
+        },
+    }
+    serialized = json.dumps(meta, sort_keys=True)
+    for secret in (
+        'SECRET_PROMPT_HEADER', 'SECRET_PROMPT_FIELD', 'SECRET_COMPLETION_KEY',
+        'SECRET_INNER_HEADER', 'SECRET_TOP_HEADER', 'SECRET_TOP_KEY',
+        'SECRET_COOKIE', 'SECRET_PASSWORD', 'SECRET_NESTED_COOKIE',
+        'SECRET_UNKNOWN_OBJECT',
+    ):
+        assert secret not in serialized
+
+    assert safe_usage_details(raw_usage) == meta['usage_details']
+    assert safe_usage_details({
+        'prompt_tokens_details': {'cached_tokens': -1, 'audio_tokens': '2'},
+        'completion_tokens_details': {
+            'reasoning_tokens': True,
+            'audio_tokens': 1.5,
+            'accepted_prediction_tokens': None,
+        },
+        'authorization': 'Bearer SECRET_ONLY',
+    }) == {}
+    assert safe_usage_details(None) == {}
+    assert safe_usage_details(['not', 'a', 'mapping']) == {}
+    assert safe_usage_details({
+        'prompt_tokens_details': ['not', 'a', 'mapping'],
+    }) == {}
 
 
 def test_legacy_constructor_compatible():

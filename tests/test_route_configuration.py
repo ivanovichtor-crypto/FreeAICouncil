@@ -1018,6 +1018,138 @@ CONTRACT_APPLICATION_SOURCE_VARIANTS = (
         "if len(aliases) != len(set(aliases)):",
         "if len(aliases) == len(set(aliases)):",
     ),
+    (
+        "probe-system-prompt",
+        "app.qualification.probe_suite",
+        '"You are a deterministic synthetic diagnostic endpoint. "',
+        '"You are a changed synthetic diagnostic endpoint. "',
+    ),
+    (
+        "probe-output-cap",
+        "app.qualification.probe_suite",
+        "OUTPUT_CAP_TOKENS = 32",
+        "OUTPUT_CAP_TOKENS = 64",
+    ),
+    (
+        "probe-prompt-text",
+        "app.qualification.probe_suite",
+        'prompt="Reply with the single word READY."',
+        'prompt="Reply with the single word READY!"',
+    ),
+    (
+        "probe-case-description",
+        "app.qualification.probe_suite",
+        'description="Minimal deterministic chat-completion probe."',
+        'description="Changed minimal chat-completion probe."',
+    ),
+    (
+        "probe-case-id-set",
+        "app.qualification.probe_suite",
+        'case_id="larger_text",',
+        'case_id="larger_text_v2",',
+    ),
+    (
+        "probe-case-parameters",
+        "app.qualification.probe_suite",
+        '_synthetic_block(160, "large")',
+        '_synthetic_block(161, "large")',
+    ),
+    (
+        "qualification-probe-source-label",
+        "app.qualification.probe_suite",
+        '"Stage 6.8 local UTF-8 byte estimate; route calibration allowance excluded"',
+        '"Stage 6.8 changed local estimate source"',
+    ),
+    (
+        "qualification-runner-identity-mapping",
+        "app.qualification.runner",
+        "    elif raw_identity_source in (\n        IDENTITY_SOURCE_PROVIDER_RESPONSE,",
+        "    elif False and raw_identity_source in (\n        IDENTITY_SOURCE_PROVIDER_RESPONSE,",
+    ),
+    (
+        "qualification-models-validation",
+        "app.qualification.models",
+        'raise ValueError(\n                    "verified identity requires fixed configured catalog provenance"\n                )',
+        'raise ValueError(\n                    "changed verified identity provenance validation"\n                )',
+    ),
+    (
+        "budget-error-slice",
+        "app.budget",
+        "class BudgetError(ValueError):\n    pass",
+        "class BudgetError(ValueError):\n    ...",
+    ),
+    (
+        "budget-input-estimate-slice",
+        "app.budget",
+        "approximate: bool = True",
+        "approximate: bool = False",
+    ),
+    (
+        "budget-integer-slice",
+        "app.budget",
+        "if type(value) is not int or value < minimum:",
+        "if type(value) is not int or value <= minimum:",
+    ),
+    (
+        "budget-evidence-slice",
+        "app.budget",
+        "if not isinstance(value, str) or not value.strip():",
+        "if isinstance(value, str) and not value.strip():",
+    ),
+    (
+        "budget-estimate-input-slice",
+        "app.budget",
+        "if tokenizer is None:",
+        "if tokenizer is not None:",
+    ),
+    (
+        "config-model-route-slice",
+        "app.config",
+        "dynamic: bool = False",
+        "dynamic: bool = True",
+    ),
+    (
+        "config-catalog-identity-slice",
+        "app.config",
+        "if len(matches) != 1:\n            return None",
+        "if len(matches) != 1:\n            return matches[0] if matches else None",
+    ),
+    (
+        "config-collective-participants-slice",
+        "app.config",
+        'return tuple(self.experts) + (ModelSlot("participant_d", self.judge.routes),)',
+        'return tuple(self.experts) + (ModelSlot("participant_e", self.judge.routes),)',
+    ),
+    (
+        "config-confirmed-canonical-id-slice",
+        "app.config",
+        "return entry.canonical_id if entry is not None else None",
+        "return None",
+    ),
+    (
+        "config-configuration-fingerprint-for-slice",
+        "app.config",
+        '"dynamic": route.dynamic,',
+        '"dynamic": not route.dynamic,',
+    ),
+    (
+        "config-experts-slice",
+        "app.config",
+        'ModelRoute("groq", "openai/gpt-oss-20b", "groq_api_key")',
+        'ModelRoute("groq", "openai/gpt-oss-20b", "other_api_key")',
+    ),
+    (
+        "config-judge-slice",
+        "app.config",
+        '                    "groq",\n                    "openai/gpt-oss-120b",\n                    "groq_api_key",',
+        '                    "groq",\n                    "openai/gpt-oss-120b-changed",\n                    "groq_api_key",',
+    ),
+    (
+        "config-route-capability-for-slice",
+        "app.config",
+        "for capability in self.model_route_capabilities:",
+        "for capability in reversed(self.model_route_capabilities):",
+    ),
 )
 
 FREELM_SOURCE_VARIANTS = (
@@ -1218,6 +1350,9 @@ def test_contract_digest_entries_are_exact_narrow_module_dependencies():
         "app.fingerprint",
         "app.ai",
         "app.peer_review",
+        "app.qualification.models",
+        "app.qualification.probe_suite",
+        "app.qualification.runner",
         "app.reviews",
         "freelm",
         "freelm._backoff",
@@ -1243,12 +1378,25 @@ def test_contract_digest_entries_are_exact_narrow_module_dependencies():
         for entry in entries if entry["selector"] is not None
     }
     assert selectors == {
+        ("app.budget", "BudgetError"),
+        ("app.budget", "InputEstimate"),
+        ("app.budget", "estimate_input"),
+        ("app.budget", "evidence"),
+        ("app.budget", "integer"),
         ("app.config", "InputCalibrationEvidence"),
         ("app.config", "ModelIdentityEntry"),
+        ("app.config", "ModelRoute"),
         ("app.config", "ModelRouteCapabilities"),
         ("app.config", "ModelSlot"),
         ("app.config", "NonBlank"),
         ("app.config", "ReportedIdentityEvidence"),
+        ("app.config", "Settings._catalog_identity"),
+        ("app.config", "Settings.collective_participants"),
+        ("app.config", "Settings.confirmed_canonical_id"),
+        ("app.config", "Settings.configuration_fingerprint_for"),
+        ("app.config", "Settings.experts"),
+        ("app.config", "Settings.judge"),
+        ("app.config", "Settings.route_capability_for"),
         ("app.config", "_parse_timestamp"),
         ("app.orchestrator", "EXPERT_SYSTEM"),
         ("app.orchestrator", "generation_system"),
@@ -1929,6 +2077,45 @@ def test_fingerprints_exclude_credential_values(monkeypatch):
     assert len(captured) >= 2
     assert all(secret_a not in text and secret_b not in text for text in captured)
     assert secret_a not in fp_a and secret_b not in fp_a
+
+
+def test_implementation_fingerprint_excludes_runtime_evidence_configuration(
+    monkeypatch,
+):
+    base = make_settings()
+    route_fingerprint._clear_contract_source_cache()
+    base_fp = base.configuration_fingerprint_for(route(*GROQ_20B))
+    secret_identity = "Authorization: Bearer SECRET_RUNTIME_IDENTITY_EVIDENCE"
+    secret_capability = "password=SECRET_RUNTIME_CAPABILITY_EVIDENCE"
+    changed_identity = tuple(
+        entry.model_copy(update={"source": secret_identity})
+        for entry in base.model_identity_catalog
+    )
+    changed_capabilities = tuple(
+        entry.model_copy(
+            update={"source": secret_capability, "context_window": 1234}
+        )
+        for entry in base.model_route_capabilities
+    )
+    changed = base.model_copy(update={
+        "model_identity_catalog": changed_identity,
+        "model_route_capabilities": changed_capabilities,
+    })
+    captured = []
+    original = route_fingerprint._canonical_json
+
+    def capture(payload):
+        text = original(payload)
+        captured.append(text)
+        return text
+
+    monkeypatch.setattr(route_fingerprint, "_canonical_json", capture)
+    changed_fp = changed.configuration_fingerprint_for(route(*GROQ_20B))
+    assert changed_fp == base_fp
+    assert all(
+        secret_identity not in text and secret_capability not in text
+        for text in captured
+    )
 
 
 @pytest.mark.parametrize("case", [
