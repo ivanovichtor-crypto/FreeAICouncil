@@ -6,8 +6,161 @@ This is an experimental orchestration system, not a guarantee of correctness or 
 
 > **Current operational caveats:** evidence catalogs are empty by default, no production route is qualified, and requests without evidenced route capacity, live-verified identity matching the current configuration fingerprint, and input calibration are blocked at admission and dispatch. API readiness requires route-keyed evidence, current fingerprints, and distinct canonical assignments; public council creation requires at least three distinct qualified participants out of four logical slots. A 3/4 cohort carries a reduced-diversity warning; fewer than three are rejected before creating a council. The browser UI shows readiness, active and excluded slots, Protocol v2 coverage and results, while retaining historical Protocol v1 rendering.
 
+## Quick Start
+
+This walkthrough goes from a clean checkout to a first council answer with Windows PowerShell. On Linux/macOS use the equivalents in [Installation](#installation). Run every command from the repository root. You need Python 3.12, internet access and free API access at three providers.
+
+A fresh checkout is not ready to run a council. FreeAICouncil starts only when at least three of its four participants have a checked route to a distinct model. Below you configure three participants, run the built-in qualification check for each route, import its results, start the application and ask your first question.
+
+> **These steps make real provider requests.** Qualification probes and council questions are sent to external providers and may consume free-tier quota or incur charges. The example uses three providers; run the probes only if that is acceptable for your accounts. The automated test suite makes no live calls.
+
+### 1. Get the project
+
+Clone the repository and enter its directory:
+
+```powershell
+git clone https://github.com/ivanovichtor-crypto/FreeAICouncil.git
+cd FreeAICouncil
+```
+
+Without Git, download the ZIP from the repository page, extract it, and open a terminal in that folder.
+
+### 2. Install dependencies
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+### 3. Create `.env` and add three API keys
+
+```powershell
+Copy-Item .env.example .env
+notepad .env
+```
+
+The template lists the supported settings with their defaults; keep those defaults for this walkthrough. `.env` is ignored by Git: never commit it. For this walkthrough, put your keys for three providers into these three lines (get them from each provider's API-keys page):
+
+```dotenv
+GROQ_API_KEY=PASTE_YOUR_GROQ_API_KEY
+ZAI_API_KEY=PASTE_YOUR_ZAI_API_KEY
+OPENROUTER_API_KEY=PASTE_YOUR_OPENROUTER_API_KEY
+```
+
+These keys make three of the four built-in participants usable:
+
+| Participant | Route used here | Credential |
+| --- | --- | --- |
+| `groq_expert` | `groq` — `openai/gpt-oss-20b` | `GROQ_API_KEY` |
+| `zai_expert` | `zai` — `glm-4.7-flash` | `ZAI_API_KEY` |
+| `participant_d` | `openrouter` — `google/gemma-4-31b-it:free` | `OPENROUTER_API_KEY` |
+
+Participants, providers, models and fallback order are fixed in `app/config.py`; no `.env` variable changes a model name. The fourth participant, `cloudflare_expert`, needs a Cloudflare API token and account id. Without it a council runs with 3 of 4 participants and shows a reduced-diversity warning; this is allowed. See [Getting to 4/4](#getting-to-44) if you want all four.
+
+### 4. Declare the three routes and qualify them
+
+Two JSON values in `.env` tell FreeAICouncil what it needs to know about each route:
+
+- `MODEL_IDENTITY_CATALOG` maps each provider/model pair to a `canonical_id`. Routes with the same `canonical_id` are treated as the same model and cannot count as independent participants, so the three entries below use three different values. `source` is the provider documentation that confirms the model id.
+- `MODEL_ROUTE_CAPABILITIES` records the route's `context_window` and `max_output_tokens` (the largest single answer the model can return). The output limit must cover the largest stage request, 4096 tokens with the default settings.
+
+In `.env`, replace the two empty `[]` values of `MODEL_IDENTITY_CATALOG` and `MODEL_ROUTE_CAPABILITIES` with the following. Keep the outer single quotes; the JSON inside uses double quotes.
+
+```dotenv
+MODEL_IDENTITY_CATALOG='[
+  {"provider": "groq", "model": "openai/gpt-oss-20b", "canonical_id": "groq/openai/gpt-oss-20b", "source": "https://console.groq.com/docs/model/openai/gpt-oss-20b"},
+  {"provider": "zai", "model": "glm-4.7-flash", "canonical_id": "zai/glm-4.7-flash", "source": "https://docs.z.ai/guides/llm/glm-4.7"},
+  {"provider": "openrouter", "model": "google/gemma-4-31b-it:free", "canonical_id": "openrouter/google/gemma-4-31b-it:free", "source": "https://openrouter.ai/google/gemma-4-31b-it:free"}
+]'
+
+MODEL_ROUTE_CAPABILITIES='[
+  {"provider": "groq", "model": "openai/gpt-oss-20b", "context_window": 131072, "max_output_tokens": 65536, "source": "https://console.groq.com/docs/model/openai/gpt-oss-20b"},
+  {"provider": "zai", "model": "glm-4.7-flash", "context_window": 200000, "max_output_tokens": 128000, "source": "https://docs.z.ai/guides/llm/glm-4.7"},
+  {"provider": "openrouter", "model": "google/gemma-4-31b-it:free", "context_window": 262144, "max_output_tokens": 32768, "source": "https://openrouter.ai/google/gemma-4-31b-it:free"}
+]'
+```
+
+The limits above are the values published by the providers in those pages when this walkthrough was written; re-check them before relying on the configuration. Do not add `reported_identities` or `input_calibration` to these entries by hand: the next steps produce them.
+
+Check that the configuration loads and see the current state. This command makes no network requests:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.qualification list
+```
+
+All three routes initially report `"qualified": false`; that is expected. Now run the qualification probe for each route. A probe sends three short synthetic requests to that one route and saves a report under `qualification-reports/`:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.qualification probe --route groq/openai/gpt-oss-20b --live --output qualification-reports\groq.json
+.\.venv\Scripts\python.exe -m app.qualification probe --route zai/glm-4.7-flash --live --output qualification-reports\zai.json
+.\.venv\Scripts\python.exe -m app.qualification probe --route openrouter/google/gemma-4-31b-it:free --live --output qualification-reports\openrouter.json
+```
+
+Without `--live` the command refuses to send anything; `dry-run` shows what a probe would do without network access. A successful probe prints `"result": "pending_manual_review"`. If it prints `incomplete` or `invalid`, read the report: `identity.reasons`, `usage.status`, `calibration.status` and `fingerprint_valid` say what failed. For example, if the provider reports a model id that is not in `MODEL_IDENTITY_CATALOG`, add that exact provider/model pair with the same `canonical_id` and repeat the probe for that route. If you change the application version or a route entry after importing, repeat the probe and import so the saved evidence matches the current configuration.
+
+> **Verification scope:** this walkthrough was exercised only with simulated probe responses, not with live provider accounts. The example configuration, the probe/import mechanism and the resulting 3/4 readiness were checked with that simulation. Real provider availability, returned model ids, limits and quotas were not verified by running the steps below and remain your responsibility.
+
+### 5. Import the three reports
+
+```powershell
+.\.venv\Scripts\python.exe -m app.qualification import qualification-reports\groq.json
+.\.venv\Scripts\python.exe -m app.qualification import qualification-reports\zai.json
+.\.venv\Scripts\python.exe -m app.qualification import qualification-reports\openrouter.json
+```
+
+Each command prints the proposed change and asks `Apply these changes? [y/N]:`. Type `y` and press Enter (or add `--apply` to skip the question). Import updates only `reported_identities` and `input_calibration` for that route in `MODEL_ROUTE_CAPABILITIES`; keys, limits, sources and every other setting stay as they are. It does not activate anything by itself.
+
+Check the result:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.qualification list
+```
+
+The readiness section should now show `"admission_ready": true` and three `assignments`. Three participants are ready; the fourth slot is still excluded.
+
+### 6. Start the application
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+Keep that window open and visit <http://127.0.0.1:8000>. The application reads `.env` at startup, so if it was already running while you imported reports, restart it. Do not use `--reload` while a council is running: a restart interrupts it.
+
+The readiness panel should show `Состав: 3/4`, the three active participants, the excluded `cloudflare_expert` and the reduced-diversity warning. The button «Запустить консилиум» is now enabled. If it is disabled, the panel shows the reason and a short instruction for fixing it (the same data is available from `GET /api/readiness`).
+
+### 7. Ask your first question
+
+Type a question in «Ваш вопрос», for example `Explain in plain language why SQLite WAL mode still allows only one writer at a time.`, and click «Запустить консилиум». The page polls the council and then shows the saved result: the participants' answers, their reviews and coverage, the scores, the winner and the final synthesis. With the default settings the overall time limit is 180 seconds; a run can finish sooner or end as `partial` if a provider fails. See [How to read the results](#how-to-read-the-results).
+
+### Getting to 4/4
+
+Optional: to make all four participants ready, add `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, add a `MODEL_IDENTITY_CATALOG` entry and a `MODEL_ROUTE_CAPABILITIES` entry for the fixed `cloudflare` route `@cf/openai/gpt-oss-120b` using the limits published at <https://developers.cloudflare.com/workers-ai/models/gpt-oss-120b/>, then probe and import it with `--route cloudflare/@cf/openai/gpt-oss-120b`. The `kilo-auto/free` fallback is a dynamic route: it is listed as excluded and never counts toward readiness.
+
+## How to read the results
+
+The browser shows a saved council; the same fields are returned by `GET /api/council/{session_id}`.
+
+**Council status** (`status`):
+
+| Status | What it means |
+| --- | --- |
+| `pending`, `running` | The council has been accepted and is still working. Answers and reviews can appear before it finishes. |
+| `completed` | Every required stage succeeded: all admitted participants answered, every expected review pair has an admissible review, and the unique winner's corrective synthesis was saved. A fully evidenced exact tie is also `completed`: it lists finalists and skips synthesis. |
+| `partial` | Useful results were saved, but at least one required stage is missing, failed, rejected or was cancelled. A partial result may still include a final synthesis if a winner could be established from the available reviews; it can also have answers and no final text. Missing votes are never counted as zero. Check coverage and error details. |
+| `failed` | No usable participant answer was produced. |
+| `interrupted` | The server stopped or the work was cancelled. Already saved answers remain. |
+
+`completed` means the procedure gathered the evidence it requires; it does not mean the answer is correct. Model judgments are untrusted external output.
+
+**Review coverage.** For N admitted participants the council expects N × (N − 1) directed reviews: 6 for a 3/4 council and 12 for a 4/4 council. «Принято рецензий: X из Y» counts only reviews that were accepted. «Без допустимой рецензии (пар)» lists missing pairs, and «Отклонено записей» lists submitted records that did not count, with a reason such as `self_review_model` (the reviewer is the same model as the target), `duplicate_reviewer_model` (the same reviewer model voted more than once on one target), `unknown_identity`, `duplicate_pair`, `invalid_pair` or `missing_answer`. A review counts only when both answers exist, both model identities are confirmed, the reviewer is not the target's model, and the reviewer model contributes one vote per target. Each candidate's row shows its score and coverage as accepted votes / expected votes. Fewer than two admissible votes leaves that candidate without a score.
+
+**Winner selection.** Each review scores 0–100 as `0.40 × correctness + 0.25 × reasoning + 0.20 × completeness + 0.15 × instruction_adherence`; the weights are fixed by the server. A candidate needs a successful answer, a confirmed model identity, no established model self-review disqualification, and at least two admissible independent votes. Its score is the median of its votes (the mean of two). The highest score wins; a unique winner produces the final synthesis, which is shown as «Итоговый синтез» and stored in `collective_result.final_text`. If the top scores are exactly equal, no unique winner is chosen: all tied leaders are shown as finalists and synthesis is skipped. If no candidate has enough admissible votes, the result says the winner was not chosen for insufficient coverage. Slot order is never a tie-breaker, and capability ratings do not affect scoring, winner selection or ties.
+
 ## Table of contents
 
+- [Quick Start](#quick-start)
+  - [Getting to 4/4](#getting-to-44)
+- [How to read the results](#how-to-read-the-results)
 - [Key features](#key-features)
 - [How FreeAICouncil works](#how-freeaicouncil-works)
   - [Twelve directed reviews](#twelve-directed-reviews-what-is-actually-counted)
@@ -31,6 +184,7 @@ This is an experimental orchestration system, not a guarantee of correctness or 
   - [Submit and poll a council with PowerShell](#submit-and-poll-a-council-with-powershell)
 - [Project structure](#project-structure)
 - [Limitations](#limitations)
+- [License](#license)
 
 ## Key features
 
@@ -202,15 +356,15 @@ Never overwrite existing credentials blindly or commit `.env`. Installation comm
 
 `Settings` loads `.env` relative to the working directory and accepts environment variables. Unknown names are ignored. Credentials stay server-side; questions, answers, and review/synthesis material are sent to external providers and also stored locally. Do not submit data you cannot share with those providers.
 
-**The committed `.env.example` is incomplete and partly obsolete.** `GEMINI_API_KEY` is not a Settings field and Google AI Studio is not an active route. Add required current fields yourself; copying the template alone is insufficient for useful v2 execution.
+`.env.example` lists every setting that is meant to be configured through the environment, with its default value; copying it to `.env` gives a valid configuration, but no route qualifies until evidence is added (see [Quick Start](#quick-start)). Participants, routes, models, prompt formats and admission rules are defined in Python in `app/config.py` and cannot be set from `.env`.
 
 | Variables | Defaults / meaning |
 | --- | --- |
 | `DATABASE_URL` | `sqlite+aiosqlite:///./freeaicouncil.sqlite3`; relative to the working directory; SQLite only |
 | `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `ZAI_API_KEY` | Empty; enable corresponding routes |
 | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | Both required for Cloudflare |
-| `KILO_API_KEY` | Optional; configured Kilo fallback is keyless |
-| `MODEL_IDENTITY_CATALOG`, `MODEL_ROUTE_CAPABILITIES`, `CAPABILITY_RATINGS` | Empty JSON arrays by default; described below. Non-empty legacy `MODEL_CAPABILITIES` is rejected |
+| `KILO_API_KEY` | Optional; configured Kilo fallback is keyless and dynamic, and never counts toward readiness |
+| `MODEL_IDENTITY_CATALOG`, `MODEL_ROUTE_CAPABILITIES` | JSON arrays, empty by default (`[]`); described below |
 | `MAX_ACTIVE_COUNCILS`, `MAX_AI_CALLS` | `2`, `6` |
 | `EXPERT_BUDGET`, `JUDGE_BUDGET`, `COUNCIL_BUDGET` | `60`, `90`, `180` seconds; per-generation/per-review, synthesis, overall; cleanup may exceed these cooperative deadlines |
 | `SHUTDOWN_GRACE` | `10` seconds per cooperative shutdown phase, not a hard deadline |
@@ -218,11 +372,8 @@ Never overwrite existing credentials blindly or commit `.env`. Installation comm
 | `GENERATION_TOKEN_BUDGET`, `REVIEW_TOKEN_BUDGET`, `SYNTHESIS_TOKEN_BUDGET` | `60000`, `100000`, `80000`; stage maxima, not additive allocations |
 | `SYNTHESIS_TOKEN_RESERVE`, `TOKEN_SAFETY_MARGIN` | `40000`, `128` |
 | `GENERATION_OUTPUT_TOKENS`, `REVIEW_OUTPUT_TOKENS`, `SYNTHESIS_OUTPUT_TOKENS` | `512`, `2048`, `4096` per request |
-| `HOST`, `PORT` | Settings defaults `127.0.0.1`, `8000`; not used to configure the Uvicorn CLI |
-| `EXPERT_MIN_SUCCESS` | Legacy setting, default `2` (validated `2..3`); v2 API creates sessions with `min_success=2` and uses collective rules |
-| `MAX_ANSWER_CHARS`, `MAX_JUDGE_CONTEXT_CHARS` | Legacy defaults `20000`, `60000`; not active v2 truncation limits |
 
-The template omits Cloudflare/ZAI/Kilo settings, all evidence catalogs, token/output settings, timeouts, and legacy character limits. Route/model changes require code configuration, not arbitrary environment model names.
+Deliberately not in the template: `GEMINI_API_KEY` is not a `Settings` field and Google AI Studio is not a route; `MODEL_CAPABILITIES` is a legacy field whose non-empty value is rejected; `EXPERT_MIN_SUCCESS`, `MAX_ANSWER_CHARS`, `MAX_JUDGE_CONTEXT_CHARS`, `HOST` and `PORT` still exist on `Settings` for compatibility but do not control v2 councils or the Uvicorn CLI; `CAPABILITY_RATINGS` cannot be configured from `.env` at all (see below). Route/model changes require code configuration, not arbitrary environment model names.
 
 Catalog JSON entries use these exact fields; provide real verified values, not sample benchmark numbers:
 
@@ -231,11 +382,11 @@ Catalog JSON entries use these exact fields; provide real verified values, not s
   - `reported_identities`: entries with `provider`, `model`, `evidence_kind` (`documented`, `historical_local_observation`, or `live_verified`), nonblank `source`, and conditional `observed_at`, `configuration_fingerprint`, `probe_suite_version` metadata (historical observations require `observed_at`; live-verified evidence requires all three). Aliases must be unique within a route and every alias must resolve through `MODEL_IDENTITY_CATALOG` to the same `canonical_id` as the requested route. Only route-scoped `live_verified` evidence whose `configuration_fingerprint` equals the current derived fingerprint and whose `probe_suite_version` equals the current probe-suite version contributes to qualification; documented/historical entries and stale fingerprints are never promoted.
   - `input_calibration`: `allowance_tokens` (nonnegative integer with no default), `source`, `observed_at`, `configuration_fingerprint`, and `probe_suite_version`. Its fingerprint and probe-suite version must equal the current values for the requested route; missing or stale calibration leaves the route incomplete and non-dispatchable.
 - Legacy `MODEL_CAPABILITIES`: only an empty value is accepted. Non-empty legacy configuration fails validation with an actionable error and must be migrated to route-keyed `MODEL_ROUTE_CAPABILITIES`.
-- `CAPABILITY_RATINGS`: `canonical_id`, `task_type`, numeric `value`, boolean `higher_is_better`, `methodology`, `scale`, `source`, and `observed_on`. Compatibility-only data; current evaluation does not use ratings for scoring, winner selection, or tie resolution. **Configuration limitation:** this model uses a strict Python `date`; an ISO date string fails Python-mapping validation. Settings decodes environment JSON to Python values, so nonempty rating JSON with a string date is not a working configuration path. Programmatic configuration needs an actual `datetime.date`; the environment-input mismatch is not fixed here.
+- `CAPABILITY_RATINGS`: **do not set this in `.env`.** It is not a supported environment configuration path: the field `observed_on` is a strict Python `date`, while Settings decodes environment JSON to plain values, so a date string fails validation. The field exists only as optional compatibility data for programmatic use (`Settings(capability_ratings=...)` with real `datetime.date` values) and is empty by default. Current evaluation does not use ratings for scoring, winner selection or tie resolution, so nothing is missing from a working configuration.
 
 ### Catalog JSON examples
 
-These JSON arrays illustrate structure only. **All values are demonstration placeholders, not facts about real models. Do not copy them into a working configuration without replacing the placeholders.** The `.invalid` URLs are deliberately nonfunctional.
+These JSON arrays illustrate structure only. **All values are demonstration placeholders, not facts about real models. Do not copy them into a working configuration without replacing the placeholders.** For a complete configuration using real fixed routes and provider documentation, see the [Quick Start](#quick-start).
 
 `MODEL_IDENTITY_CATALOG`:
 
@@ -245,7 +396,7 @@ These JSON arrays illustrate structure only. **All values are demonstration plac
     "provider": "EXAMPLE_PROVIDER_NOT_REAL",
     "model": "EXAMPLE_MODEL_NOT_REAL",
     "canonical_id": "example/nonexistent-model",
-    "source": "https://evidence.invalid/replace-with-identity-evidence"
+    "source": "REPLACE_WITH_IDENTITY_EVIDENCE"
   }
 ]
 ```
@@ -259,13 +410,13 @@ These JSON arrays illustrate structure only. **All values are demonstration plac
     "model": "EXAMPLE_MODEL_NOT_REAL",
     "context_window": "REPLACE_WITH_VERIFIED_INTEGER",
     "max_output_tokens": "REPLACE_WITH_VERIFIED_INTEGER",
-    "source": "https://evidence.invalid/replace-with-limit-evidence",
+    "source": "REPLACE_WITH_LIMIT_EVIDENCE",
     "reported_identities": [
       {
         "provider": "EXAMPLE_PROVIDER_NOT_REAL",
         "model": "EXAMPLE_REPORTED_MODEL_NOT_REAL",
         "evidence_kind": "live_verified",
-        "source": "https://evidence.invalid/replace-with-live-identity-evidence",
+        "source": "REPLACE_WITH_LIVE_IDENTITY_EVIDENCE",
         "observed_at": "REPLACE_WITH_OBSERVED_ISO_TIMESTAMP",
         "configuration_fingerprint": "REPLACE_WITH_QUALIFICATION_CONFIGURATION_FINGERPRINT",
         "probe_suite_version": "REPLACE_WITH_PROBE_SUITE_VERSION"
@@ -273,7 +424,7 @@ These JSON arrays illustrate structure only. **All values are demonstration plac
     ],
     "input_calibration": {
       "allowance_tokens": "REPLACE_WITH_VERIFIED_INTEGER",
-      "source": "https://evidence.invalid/replace-with-calibration-evidence",
+      "source": "REPLACE_WITH_CALIBRATION_EVIDENCE",
       "observed_at": "REPLACE_WITH_OBSERVED_ISO_TIMESTAMP",
       "configuration_fingerprint": "REPLACE_WITH_QUALIFICATION_CONFIGURATION_FINGERPRINT",
       "probe_suite_version": "REPLACE_WITH_PROBE_SUITE_VERSION"
@@ -282,7 +433,7 @@ These JSON arrays illustrate structure only. **All values are demonstration plac
 ]
 ```
 
-The quoted placeholders are intentionally **not valid Settings values**: replace numeric placeholders with verified JSON integers and timestamp/provenance placeholders with real evidence, never invented values. `context_window` and `max_output_tokens` must be positive and `max_output_tokens` cannot exceed `context_window`; both are optional only so partial diagnostic entries can load. An entry qualifies only with confirmed requested route identity, complete limits, at least one route-scoped `live_verified` alias mapping to that same `canonical_id` whose fingerprint equals the current derived route configuration fingerprint, matching current probe-suite version on both identity and calibration evidence, valid current `input_calibration`, and `max_output_tokens` covering the maximum configured stage output (currently 4096 tokens). Partial entries and missing, mismatched or stale evidence never qualify. Each route key is an exact `(provider, model)` pair; evidence for one route never covers another route or a canonical model ID. Unknown keys and dynamic routes such as Kilo are rejected. These examples do not configure `CAPABILITY_RATINGS` or bypass its strict-date limitation described above.
+The quoted placeholders are intentionally **not valid Settings values**: replace numeric placeholders with verified JSON integers and timestamp/provenance placeholders with real evidence, never invented values. `context_window` and `max_output_tokens` must be positive and `max_output_tokens` cannot exceed `context_window`; both are optional only so partial diagnostic entries can load. An entry qualifies only with confirmed requested route identity, complete limits, at least one route-scoped `live_verified` alias mapping to that same `canonical_id` whose fingerprint equals the current derived route configuration fingerprint, matching current probe-suite version on both identity and calibration evidence, valid current `input_calibration`, and `max_output_tokens` covering the maximum configured stage output (currently 4096 tokens). Partial entries and missing, mismatched or stale evidence never qualify. Each route key is an exact `(provider, model)` pair; evidence for one route never covers another route or a canonical model ID. Unknown keys and dynamic routes such as Kilo are rejected. `reported_identities` and `input_calibration` are normally not written by hand: the qualification `probe` writes them into a report and `import` applies them.
 
 `configuration_fingerprint` is the SHA-256 digest of canonical JSON derived by `app.fingerprint.derive_configuration_fingerprint` (or `Settings.configuration_fingerprint_for(route)`). Its non-secret inputs include the exact requested provider and model, route parameters (credential selector names, `keyless`, `dynamic`), provider adapter identity and contract version, installed FreeLM version, application request/message format and sampling parameters, prompt-format contract version, qualification probe-suite version, and an `implementation_contract_digest`. The implementation digest is a second deterministic SHA-256 over canonical JSON entries pairing deterministic module identifiers with SHA-256 hashes of normalized source text. It covers the complete source of `app.fingerprint`, `app.ai`, `app.peer_review`, `app.reviews`, `app.qualification.models`, `app.qualification.probe_suite` and `app.qualification.runner`; the selected `app.config` route/identity/capability validation definitions `NonBlank`, `_parse_timestamp`, `ModelRoute`, `ModelIdentityEntry`, `ModelSlot`, `ReportedIdentityEvidence`, `InputCalibrationEvidence`, `ModelRouteCapabilities`, and `Settings._catalog_identity`, `Settings.confirmed_canonical_id`, `Settings.route_capability_for`, `Settings.configuration_fingerprint_for`, `Settings.collective_participants`, `Settings.experts`, and `Settings.judge`; only the AST-selected prompt-construction and dispatch regions of `app.orchestrator` (`EXPERT_SYSTEM`, `generation_system`, `Orchestrator._run`, `Orchestrator._synthesis_input`) and the AST-selected `app.budget` slices `BudgetError`, `InputEstimate`, `estimate_input`, `evidence`, and `integer`; the installed FreeLM loader packages `freelm` and `freelm.providers`; the relevant FreeLM request/routing runtime closure `freelm._types`, `freelm.client`, `freelm._engine`, `freelm.discovery`, `freelm._state`, `freelm._version`, `freelm.errors`, `freelm.strategy`, `freelm._backoff`, `freelm._ratelimit`, `freelm._breaker`, `freelm._cache`, `freelm.registry`, `freelm._keys`, and `freelm.providers.base`; and the selected provider adapter module resolved from the adapter class's actual defining module (for example `freelm.providers.groq` or `freelm.providers.openrouter`). Source paths are resolved from imported modules' `__file__`; absolute paths and module-source values are not included, only deterministic module identifiers and source hashes. Every derivation rereads current source bytes, normalizes line endings (`CRLF`/`CR`/`LF` produce the same hash), and computes SHA-256 from the normalized content; filesystem stat metadata is never treated as proof that source is unchanged. AST/profile and digest caches are bounded and keyed only by newly calculated content digests. Every included full-source Python module is parsed with `ast.parse` after decoding and line-ending normalization, and missing, unresolvable, unreadable, non-`.py`, undecodable, syntactically invalid, or invalid AST source fails closed with `FingerprintUnavailable`. AST selectors must resolve exactly one definition at each expected scope; missing, malformed, ambiguous, duplicate parent, or duplicate terminal definitions fail closed instead of selecting the first match. Assignment bindings are extracted recursively from `Name`, `Tuple`, `List`, and `Starred` targets (including nested destructuring), and any same-scope assignment or definition that shadows a selected terminal or parent class name fails closed; lexical scope boundaries are preserved. Request message roles are never stripped or normalized: only exact validated `system`/`user` strings of the required two-message shape are accepted, blank, whitespace-padded, non-string, unsupported, or wrong-count roles fail closed before dispatch, and both the fingerprint payload and emitted request messages derive from the same validated role strings. No API key, credential, user question, generated answer, or other arbitrary runtime data is hashed or included in the digest. Credential values and secrets are never inputs. Runtime `MODEL_IDENTITY_CATALOG` canonical/source values, `MODEL_ROUTE_CAPABILITIES` values and evidence text, and other configured evidence are configuration/runtime-evidence identity, not implementation source, and are intentionally excluded from this implementation fingerprint; reports handle them through fixed provenance labels and semantic validation instead. Changing a covered implementation, provider, model, route parameter, adapter, request role or contract, prompt contract, probe-suite version, or installed FreeLM version changes the derived fingerprint and invalidates evidence recorded for the previous configuration; a nonblank fingerprint string alone never qualifies. Because complete source is hashed for the listed shared modules, harmless edits inside them (comments, docstrings, formatting, added lines, unrelated helpers or methods, unrelated package exports, defaults or unused code) also trigger requalification; changes in `app.orchestrator` outside the selected source regions, unrelated application configuration or secrets, unrelated documentation or frontend files, other FreeLM provider modules, or credential values do not. Digest scope is the route-qualification contract: request construction; response metadata and usage interpretation; the selected provider adapter and relevant FreeLM routing, model discovery, candidate selection, error classification, and rate-limit behavior; prompt input shapes used for calibration; and identity/capability validation. It is not a general persistence, UI, or recovery integrity fingerprint: `app.collective_store` and `app.collective_reconcile` changes are protected by protocol regression tests rather than route qualification fingerprints, unless a specifically selected function directly changes the provider request or response contract. The manual version labels (`FINGERPRINT_SCHEMA_VERSION`, `PROVIDER_ADAPTER_CONTRACT_VERSION`, `FREELM_REQUEST_FORMAT_VERSION`, `PROMPT_FORMAT_CONTRACT_VERSION`, and `QUALIFICATION_PROBE_SUITE_VERSION`) remain semantic markers and must be bumped when payload semantics, probe protocol/evidence expectations, or a semantic contract changes without a covered source change; they are not the only stale-evidence protection. There is no arbitrary calendar expiry: fingerprints detect local non-secret configuration and covered implementation changes, not silent provider-side changes, alias/deployment changes, quota changes, or credential/account changes that leave local configuration unchanged. Re-probe when provider behavior may have changed; mandatory freshness limited by `observed_at` provenance is not a guarantee against provider-side drift.
 
@@ -506,3 +657,7 @@ A terminal state does not guarantee a final synthesis: partial, failed, or inter
 - Snapshots are not complete reproducibility manifests: they do not capture the full effective provider configuration, prompts, catalogs, ratings, or every stage's usage. Startup reconciliation restores the saved cohort snapshot for v2 sessions that carry one; historical sessions without a cohort use the legacy fallback based on current settings.
 - Questions and responses are stored in plaintext SQLite; no encryption, retention policy, automatic deletion, or periodic backup is implemented. Backup files also contain user data.
 - No live-provider, pricing, free-quota, cross-platform installation, or real-answer-quality guarantee is implied. The browser UI presents Protocol v2 results but does not expose every raw snapshot or metadata field.
+
+## License
+
+FreeAICouncil is released under the [MIT License](LICENSE). The full text and copyright notice are in the [LICENSE](LICENSE) file.

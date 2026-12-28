@@ -63,6 +63,33 @@ test('two participants block submit',async()=>{
   assert.equal(elements.get('#start').disabled,true);
   assert.match(elements.get('#readiness').text,/Нужны как минимум три/);
 });
+for(const [reason,expected] of [
+  ['insufficient_provider_keys',/не хватает ключей API/],
+  ['insufficient_route_evidence',/квалифицировано 2 из 4/],
+  ['canonical_identity_collision',/совпадают канонические модели/],
+  ['not_ready',/не завершило запуск/],
+]){
+  test(`readiness refusal explains ${reason} with a next step`,async()=>{
+    const {context,elements,setReadiness}=setup();
+    setReadiness({ready:false,reason,available_count:2,cohort:null});
+    await vm.runInContext('refreshReadiness()',context);
+    const text=elements.get('#readiness').text;
+    assert.equal(elements.get('#start').disabled,true);
+    assert.match(text,expected);
+    assert.match(text,/Запуск недоступен/);
+    assert.match(text,/Как устранить:/);
+    assert.doesNotMatch(text,/ошибка AI/);
+  });
+}
+test('ready council keeps cohort and omits the refusal hint',async()=>{
+  const {context,elements,setReadiness}=setup();
+  setReadiness({ready:true,reason:null,available_count:4,cohort:cohort(4)});
+  await vm.runInContext('refreshReadiness()',context);
+  const text=elements.get('#readiness').text;
+  assert.equal(elements.get('#start').disabled,false);
+  assert.match(text,/Состав: 4\/4/);
+  assert.doesNotMatch(text,/Запуск недоступен|Как устранить:/);
+});
 test('legacy coverage uses four, never silently shrinks to three',()=>{
   const {context}=setup();
   context.root=new Element('section');

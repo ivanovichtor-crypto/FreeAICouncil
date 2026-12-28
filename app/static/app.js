@@ -410,6 +410,30 @@ function renderCohort(root,cohort,showWarning=true){
   root.append(section);
 }
 let admissionReady=false;
+function readinessExplanation(data){
+  const reason=nonEmptyText(data.reason);
+  const count=finiteNumber(data.available_count)?String(data.available_count):'0';
+  if(reason==='insufficient_provider_keys')return {
+    reason:'не хватает ключей API: провайдеры с ключами есть менее чем у трёх участников.',
+    hint:'Укажите в .env ключи API как минимум трёх провайдеров из поддерживаемых маршрутов и перезапустите приложение.'
+  };
+  if(reason==='insufficient_route_evidence')return {
+    reason:`квалифицировано ${count} из 4 участников, нужны как минимум три.`,
+    hint:'Пройдите проверку маршрута (probe) и импорт его отчёта (import) для нужных участников — см. README, раздел Quick Start — затем нажмите «Обновить готовность».'
+  };
+  if(reason==='canonical_identity_collision')return {
+    reason:'у разных участников совпадают канонические модели.',
+    hint:'Нужны три разные модели: исправьте canonical_id в MODEL_IDENTITY_CATALOG или добавьте маршрут с другой моделью, затем повторите probe и import и перезапустите приложение.'
+  };
+  if(reason==='not_ready')return {
+    reason:'приложение ещё не завершило запуск.',
+    hint:'Подождите несколько секунд и нажмите «Обновить готовность».'
+  };
+  return {
+    reason:`квалифицировано ${count} из 4. Нужны как минимум три независимых участника с квалифицированными маршрутами.`,
+    hint:'Проверьте ключи API и свидетельства маршрутов — см. README, раздел Quick Start.'
+  };
+}
 async function refreshReadiness(){
   const root=$('#readiness');
   try{
@@ -418,7 +442,12 @@ async function refreshReadiness(){
     const data=await response.json();admissionReady=data.ready===true;
     root.replaceChildren();
     if(data.cohort)renderCohort(root,data.cohort);
-    else root.append(el('p','warnings',`Запуск недоступен: квалифицировано ${data.available_count||0}/4. Нужны как минимум три независимых участника.`));
+    if(!admissionReady){
+      const explanation=readinessExplanation(data);
+      const box=el('div','warnings readiness-hint');
+      box.append(el('p',null,`Запуск недоступен: ${explanation.reason}`),el('p',null,`Как устранить: ${explanation.hint}`));
+      root.append(box);
+    }
   }catch(error){admissionReady=false;root.replaceChildren(el('p','warnings','Не удалось проверить готовность. Повторите проверку.'));}
   const retry=el('button',null,'Обновить готовность');retry.onclick=refreshReadiness;root.append(retry);
   $('#start').disabled=loading||!admissionReady;
