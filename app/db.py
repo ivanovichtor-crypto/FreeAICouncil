@@ -69,6 +69,7 @@ class ExpertResponse(Base):
     finished_at: Mapped[datetime|None] = mapped_column(DateTime(timezone=True), nullable=True)
     duration_ms: Mapped[int|None] = mapped_column(Integer, nullable=True)
     truncated: Mapped[bool] = mapped_column(Boolean, default=False)
+    finish_reason: Mapped[str|None] = mapped_column(String(80), nullable=True)
     canonical_model_id: Mapped[str|None] = mapped_column(String(200), nullable=True)
     identity_source: Mapped[str|None] = mapped_column(String(300), nullable=True)
     identity_confirmed: Mapped[bool] = mapped_column(Boolean, server_default='0')
@@ -362,6 +363,38 @@ async def _cancellation_safe_connect(database, *, iter_chunk_size=64, **kwargs):
     return await connection
 
 
+_ADDITIVE_V2_COLUMNS = {
+    "expert_responses": {
+        "finish_reason": "VARCHAR(80)",
+    },
+    "collective_results": {
+        "finish_reason": "VARCHAR(80)",
+        "truncated": "BOOLEAN",
+    },
+    "model_call_attempts": {
+        "response_id": "VARCHAR(200)",
+        "finish_reason": "VARCHAR(80)",
+        "response_metadata": "TEXT",
+    },
+}
+
+
+async def _add_missing_v2_columns(conn):
+    """Add diagnostic columns to an existing database without touching rows."""
+    def add(sync_conn):
+        for table, columns in _ADDITIVE_V2_COLUMNS.items():
+            existing = {
+                row[1]
+                for row in sync_conn.exec_driver_sql(f'PRAGMA table_info("{table}")')
+            }
+            for name, sql_type in columns.items():
+                if name not in existing:
+                    sync_conn.exec_driver_sql(
+                        f'ALTER TABLE "{table}" ADD COLUMN "{name}" {sql_type}'
+                    )
+    await conn.run_sync(add)
+
+
 async def init_db(url):
     engine=create_async_engine(url, connect_args={
         'timeout': 5,
@@ -371,9 +404,12 @@ async def init_db(url):
         @event.listens_for(engine.sync_engine, 'connect')
         def _sqlite(dbapi_conn, _):
             cur=dbapi_conn.cursor(); cur.execute('PRAGMA foreign_keys=ON'); cur.execute('PRAGMA synchronous=NORMAL'); cur.close()
-        from .migrations import migrate
+        # Register the Protocol v2 tables before creating the current schema.
+        from . import collective_db  # noqa: F401
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await _add_missing_v2_columns(conn)
         async with engine.connect() as conn:
-            await migrate(conn)
             await conn.exec_driver_sql('PRAGMA journal_mode=WAL')
         return engine, async_sessionmaker(engine, class_=CancellationSafeSession, expire_on_commit=False)
     except BaseException:

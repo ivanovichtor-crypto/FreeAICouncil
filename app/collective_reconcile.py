@@ -36,7 +36,7 @@ async def reconcile(db, sid, settings):
             errors=json.loads(row.errors or '[]'),recommendations=json.loads(row.recommendations or '[]'))))
         identity=admitted_identity(row.reviewer_slot, batch)
         evidence.append(ReviewEvidence(review,identity))
-    evaluation=evaluate(session_slots(parent, settings),identities,evidence,settings.capability_ratings,parent.task_type)
+    evaluation=evaluate(session_slots(parent, settings), identities, evidence)
     rejected={(r,t):reason for r,t,reason in evaluation.rejected}
     for row in rows:
         batch = batches.get(row.reviewer_slot)

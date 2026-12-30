@@ -1,6 +1,7 @@
-import asyncio, logging, time, uuid
+import asyncio, json, logging, time, uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -9,7 +10,7 @@ from .config import Settings
 from .db import (init_db, CouncilSession, ExpertResponse, JudgeResponse, utcnow, elapsed_ms,
                  _drain, _gather_owned, drain_background_closes,
                  pending_background_closes)
-from .ai import FreeLMClient
+from .ai import TookenClient, truncation_state
 from .orchestrator import Orchestrator
 from .schemas import *
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(name)s %(message)s')
@@ -231,6 +232,44 @@ async def _run_shutdown_step(label,operation,errors,cancellation,logger):
     return result
 
 
+def _origin_parts(value):
+    """Parse a bare http(s) origin into (scheme, hostname, effective_port)."""
+    try:
+        parts=urlsplit(value)
+        port=parts.port
+        hostname=parts.hostname
+    except ValueError:
+        return None
+    scheme=parts.scheme.lower()
+    if scheme not in {'http','https'} or not hostname:return None
+    if parts.username is not None or parts.password is not None:return None
+    if parts.path not in ('','/') or parts.query or parts.fragment:return None
+    if port is None:port=443 if scheme=='https' else 80
+    return scheme,hostname.lower(),port
+
+
+def _same_origin(origin,request):
+    """Accept only an Origin that exactly matches this request's own origin.
+
+    The expected origin comes from the actual ASGI scheme and the request URL
+    (built from the Host header); X-Forwarded-* headers are deliberately not
+    consulted.  Any local port and either allowed loopback hostname works.
+    """
+    source=_origin_parts(origin)
+    if source is None:return False
+    try:
+        url=request.url
+        scheme=url.scheme.lower()
+        port=url.port
+        hostname=url.hostname
+    except ValueError:
+        return False
+    if scheme not in {'http','https'}:return False
+    if port is None:port=443 if scheme=='https' else 80
+    target=(scheme,(hostname or '').lower(),port)
+    return source==target
+
+
 def create_app(settings=None,ai_client=None):
     s=settings or Settings();injected=ai_client
     @asynccontextmanager
@@ -238,7 +277,7 @@ def create_app(settings=None,ai_client=None):
         engine=ai=None
         try:
             engine,sessions=await init_db(s.database_url);app.state.engine=engine;app.state.sessions=sessions
-            app.state.manager=TaskManager(s.max_active_councils);ai=injected or FreeLMClient();app.state.ai=ai;app.state.ai_sem=asyncio.Semaphore(s.max_ai_calls)
+            app.state.manager=TaskManager(s.max_active_councils);ai=injected or TookenClient(s.tooken_api_key);app.state.ai=ai;app.state.ai_sem=asyncio.Semaphore(s.max_ai_calls)
             async with sessions() as db:
                 rows=list((await db.execute(select(CouncilSession).where(CouncilSession.status.in_(['pending','running'])))).scalars())
                 # Each v2 recovery owns one transaction, including its write claim.
@@ -419,7 +458,7 @@ def create_app(settings=None,ai_client=None):
         if host not in {'127.0.0.1','localhost','::1'}:return JSONResponse(status_code=400,content={'error':{'code':'invalid_host','message':'Host is not allowed','request_id':rid}})
         if request.method in {'POST','PUT','PATCH','DELETE'}:
             origin=request.headers.get('origin')
-            if origin and origin.rstrip('/') not in {'http://127.0.0.1:8000','http://localhost:8000'}:return JSONResponse(status_code=403,content={'error':{'code':'cross_origin_denied','message':'Cross-origin requests are not allowed','request_id':rid}})
+            if origin and not _same_origin(origin,request):return JSONResponse(status_code=403,content={'error':{'code':'cross_origin_denied','message':'Cross-origin requests are not allowed','request_id':rid}})
         response=await call_next(request);response.headers['X-Request-ID']=rid;return response
     @app.exception_handler(Exception)
     async def errors(req,exc):
@@ -445,7 +484,7 @@ def create_app(settings=None,ai_client=None):
         status = s.readiness_status()
         if not app.state.ready or not status.admission_ready:
             raise HTTPException(503,detail={'code':status.reason or 'not_ready',
-                'message':'Для запуска нужны как минимум три независимых участника с действующими свидетельствами маршрутов'})
+                'message':'Для запуска нужен TOOKEN_API_KEY'})
         cohort = admit(s, status)
         mgr=app.state.manager
         acceptance=mgr.admit()
@@ -487,15 +526,25 @@ def create_app(settings=None,ai_client=None):
                 warnings.append(cohort.public()['warning'])
             expected = len(cohort.slots) if cohort is not None else (4 if row.protocol_version == 2 else 3)
             if len([e for e in ex if e.status=='succeeded']) < expected:warnings.append('Экспертный состав неполный или ещё выполняется')
-            models=[(e.actual_provider,e.actual_model) for e in ex if e.status=='succeeded' and e.actual_provider and e.actual_model]
-            if len(set(models))<len(models):warnings.append('Несколько слотов сообщили одинаковые фактические provider/model')
-            from .collective_db import ReviewBatch, PeerReview, CollectiveResult
+            from .collective_db import (ReviewBatch, PeerReview, CollectiveResult,
+                                        ModelCallAttempt)
             def fields(obj):
-                return {column.name:getattr(obj,column.name) for column in obj.__table__.columns} if obj else None
+                if not obj:return None
+                values={column.name:getattr(obj,column.name) for column in obj.__table__.columns}
+                if isinstance(values.get('response_metadata'),str):
+                    try:values['response_metadata']=json.loads(values['response_metadata'])
+                    except ValueError:values['response_metadata']=None
+                return values
+            def slot_truncation(e):
+                state=truncation_state(e.finish_reason)
+                return True if state is None and e.truncated else state
             batches=list((await db.scalars(select(ReviewBatch).where(ReviewBatch.session_id==sid))).all())
             reviews=list((await db.scalars(select(PeerReview).where(PeerReview.session_id==sid))).all())
             collective=await db.get(CollectiveResult,sid)
-            return CouncilOut(cohort=cohort.public() if cohort else None,config_snapshot=__import__('json').loads(row.config_snapshot),protocol_version=row.protocol_version,review_batches=[fields(x) for x in batches],peer_reviews=[fields(x) for x in reviews],collective_result=fields(collective),session_id=row.id,question=row.question,status=row.status,phase=row.phase,created_at=row.created_at,updated_at=row.updated_at,started_at=row.started_at,finished_at=row.finished_at,duration_ms=row.duration_ms,min_success=row.min_success,retry_of_session_id=row.retry_of_session_id,error_code=row.error_code,error_message=row.error_message,experts=[SlotOut(canonical_model_id=e.canonical_model_id,identity_source=e.identity_source,identity_confirmed=e.identity_confirmed,expert_slot=e.expert_slot,requested_provider=e.requested_provider,requested_model=e.requested_model,actual_provider=e.actual_provider,actual_model=e.actual_model,status=e.status,text=e.text,error_code=e.error_code,error_message=e.error_message,duration_ms=e.duration_ms,truncated=e.truncated) for e in ex],judge=JudgeOut(status=j.status,requested_provider=j.requested_provider,requested_model=j.requested_model,actual_provider=j.actual_provider,actual_model=j.actual_model,text=j.text,error_code=j.error_code,error_message=j.error_message,duration_ms=j.duration_ms,truncated=j.truncated) if j else None,warnings=warnings)
+            attempts=list((await db.scalars(select(ModelCallAttempt).where(
+                ModelCallAttempt.session_id==sid
+            ).order_by(ModelCallAttempt.started_at, ModelCallAttempt.id))).all())
+            return CouncilOut(cohort=cohort.public() if cohort else None,config_snapshot=__import__('json').loads(row.config_snapshot),protocol_version=row.protocol_version,review_batches=[fields(x) for x in batches],peer_reviews=[fields(x) for x in reviews],collective_result=fields(collective),attempts=[fields(x) for x in attempts],session_id=row.id,question=row.question,status=row.status,phase=row.phase,created_at=row.created_at,updated_at=row.updated_at,started_at=row.started_at,finished_at=row.finished_at,duration_ms=row.duration_ms,min_success=row.min_success,retry_of_session_id=row.retry_of_session_id,error_code=row.error_code,error_message=row.error_message,experts=[SlotOut(canonical_model_id=e.canonical_model_id,identity_source=e.identity_source,identity_confirmed=e.identity_confirmed,expert_slot=e.expert_slot,requested_provider=e.requested_provider,requested_model=e.requested_model,actual_provider=e.actual_provider,actual_model=e.actual_model,status=e.status,text=e.text,error_code=e.error_code,error_message=e.error_message,duration_ms=e.duration_ms,truncated=slot_truncation(e),finish_reason=e.finish_reason) for e in ex],judge=JudgeOut(status=j.status,requested_provider=j.requested_provider,requested_model=j.requested_model,actual_provider=j.actual_provider,actual_model=j.actual_model,text=j.text,error_code=j.error_code,error_message=j.error_message,duration_ms=j.duration_ms,truncated=j.truncated) if j else None,warnings=warnings)
     @app.get('/api/council/{session_id}',response_model=CouncilOut)
     async def get_council(session_id:str):return await detail(session_id)
     @app.post('/api/council/{session_id}/retry',status_code=202,response_model=Accepted)

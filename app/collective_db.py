@@ -87,6 +87,8 @@ class CollectiveResult(Base):
     tied_slots: Mapped[str|None] = mapped_column(Text)
     synthesis_status: Mapped[str] = mapped_column(String(20), server_default='pending')
     final_text: Mapped[str|None] = mapped_column(Text)
+    finish_reason: Mapped[str|None] = mapped_column(String(80), nullable=True)
+    truncated: Mapped[bool|None] = mapped_column(Boolean, nullable=True)
     actual_provider: Mapped[str|None] = mapped_column(String(50))
     actual_model: Mapped[str|None] = mapped_column(String(150))
     canonical_model_id: Mapped[str|None] = mapped_column(String(200))
@@ -106,4 +108,50 @@ class CollectiveResult(Base):
         CheckConstraint("identity_confirmed IN (0,1) AND (identity_confirmed=0 OR "
                         "(canonical_model_id IS NOT NULL AND length(trim(canonical_model_id))>0 "
                         "AND identity_source IS NOT NULL AND length(trim(identity_source))>0))"),
+    )
+
+
+class ModelCallAttempt(Base):
+    """One physical call to a pinned participant model.
+
+    Append-only operational journal; prompts, response bodies and credentials
+    are deliberately absent.
+    """
+    __tablename__ = 'model_call_attempts'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey('council_sessions.id', ondelete='CASCADE'), index=True)
+    expert_slot: Mapped[str] = mapped_column(String(50))
+    stage: Mapped[str] = mapped_column(String(20))
+    requested_model: Mapped[str] = mapped_column(String(150))
+    attempt_number: Mapped[int] = mapped_column(Integer)
+    succeeded: Mapped[bool] = mapped_column(Boolean, server_default='0')
+    http_status: Mapped[int|None] = mapped_column(Integer)
+    actual_model: Mapped[str|None] = mapped_column(String(150))
+    error_code: Mapped[str|None] = mapped_column(String(80))
+    error_message: Mapped[str|None] = mapped_column(String(300))
+    response_id: Mapped[str|None] = mapped_column(String(200), nullable=True)
+    finish_reason: Mapped[str|None] = mapped_column(String(80), nullable=True)
+    response_metadata: Mapped[str|None] = mapped_column(Text, nullable=True)
+    prompt_tokens: Mapped[int|None] = mapped_column(Integer)
+    completion_tokens: Mapped[int|None] = mapped_column(Integer)
+    total_tokens: Mapped[int|None] = mapped_column(Integer)
+    usage_source: Mapped[str] = mapped_column(String(30), server_default='unavailable')
+    cost: Mapped[str|None] = mapped_column(Text)
+    cost_unit: Mapped[str|None] = mapped_column(String(30))
+    dispatched: Mapped[bool|None] = mapped_column(Boolean)
+    consumption_uncertain: Mapped[bool] = mapped_column(Boolean, server_default='1')
+    duration_ms: Mapped[int|None] = mapped_column(Integer)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        UniqueConstraint('session_id', 'expert_slot', 'stage', 'attempt_number'),
+        CheckConstraint("stage IN ('generation','peer_review','synthesis')"),
+        CheckConstraint('attempt_number BETWEEN 1 AND 3'),
+        CheckConstraint("length(trim(requested_model)) > 0"),
+        CheckConstraint("length(trim(expert_slot)) > 0"),
+        *[CheckConstraint(f'{name} IS NULL OR {name} >= 0')
+          for name in ('prompt_tokens', 'completion_tokens', 'total_tokens',
+                       'duration_ms', 'http_status')],
+        CheckConstraint('cost IS NULL OR length(trim(cost)) > 0'),
     )

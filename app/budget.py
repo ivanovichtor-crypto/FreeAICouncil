@@ -1,9 +1,8 @@
 """Single-process, per-council token accounting.
 
-One reservation per attempted route, including fallbacks. Mark sent immediately
-before API dispatch. Unknown usage after dispatch is charged at the full reserve.
-Evidence for context limits and estimation must be supplied by the integrator;
-unknown capacity is rejected, never treated as unlimited.
+One reservation per physical model attempt, including retries. Mark sent
+immediately before API dispatch. Unknown usage after dispatch is charged at
+the full reserve; no provider model limit is inferred or treated as unlimited.
 """
 import asyncio
 import logging
@@ -14,14 +13,29 @@ from dataclasses import dataclass
 from typing import Callable
 from uuid import uuid4
 
-from .config import ModelCapabilities
-
 STAGES = frozenset({"generation", "peer_review", "synthesis"})
+BUDGET_LIMIT_CODES = frozenset({
+    "stage_budget_exceeded",
+    "total_budget_exceeded",
+    "context_limit_exceeded",
+})
 log = logging.getLogger(__name__)
 
 
 class BudgetError(ValueError):
-    pass
+    """Budget validation or accounting error.
+
+    Only BudgetError instances carrying a code from BUDGET_LIMIT_CODES are
+    user-facing capacity limits. Other instances indicate an invalid request
+    or an accounting invariant failure and must not be reclassified.
+    """
+
+    def __init__(self, message="Budget accounting error", *, code="budget_error",
+                 diagnostics=None):
+        self.code = code
+        self.message = message
+        self.diagnostics = dict(diagnostics) if isinstance(diagnostics, dict) else {}
+        super().__init__(message)
 
 
 def integer(value, name, minimum=0):
@@ -49,17 +63,21 @@ class InputEstimate:
 
 def estimate_input(system: str, prompt: str, *, framing_tokens: int,
                    source: str, tokenizer: Callable[[str], int] | None = None):
-    """Estimate without truncation. Source must evidence the tokenizer OR the
-    UTF-8 byte upper bound AND supplied chat framing bound for this route.
-    No universal tokenizer/framing guarantee is claimed. Empty source fails shut.
-    A tokenizer callable returns a count (including any model-specific handling).
+    """Estimate without truncation.
+
+    Source must evidence either the tokenizer or the UTF-8 byte fallback and
+    the supplied chat framing bound for this route. The fallback applies
+    ceil(UTF-8 bytes / 2); it is a starting estimate, not a tokenizer and not a
+    universal upper bound. Empty evidence fails shut. A tokenizer callable
+    returns a count (including any model-specific handling).
     """
     evidence(source)
     integer(framing_tokens, "framing tokens")
     if not isinstance(system, str) or not isinstance(prompt, str):
         raise BudgetError("input must be text")
     if tokenizer is None:
-        count = len(system.encode("utf-8")) + len(prompt.encode("utf-8"))
+        byte_count = len(system.encode("utf-8")) + len(prompt.encode("utf-8"))
+        count = (byte_count + 1) // 2
     else:
         count = integer(tokenizer(system), "system tokens") + integer(tokenizer(prompt), "prompt tokens")
     return InputEstimate(count + framing_tokens, source, tokenizer is None)
@@ -98,31 +116,54 @@ class TokenBudgetManager:
                 used[stage] += amount
         return used
 
-    async def reserve(self, stage: str, estimate: InputEstimate, output_tokens: int,
-                      capabilities: ModelCapabilities | None) -> Reservation:
+    async def reserve(self, stage: str, estimate: InputEstimate,
+                      output_tokens: int) -> Reservation:
         if stage not in STAGES:
             raise BudgetError("unknown stage")
         if not isinstance(estimate, InputEstimate):
             raise BudgetError("verified input estimate required")
         integer(output_tokens, "output tokens", 1)
-        if capabilities is None or capabilities.context_window is None:
-            raise BudgetError("unknown context window for attempted route")
-        if capabilities.max_output_tokens is None:
-            raise BudgetError("unknown output limit for attempted route")
-        if output_tokens > capabilities.max_output_tokens:
-            raise BudgetError("output limit exceeded")
         amount = estimate.tokens + output_tokens + self.safety_margin
-        if amount > capabilities.context_window:
-            raise BudgetError("context window exceeded")
         async with self._lock:
             used = self._usage()
-            if used[stage] + amount > self.limits[stage]:
-                raise BudgetError("stage budget exhausted")
+            stage_limit = self.limits[stage]
+            stage_available = max(0, stage_limit - used[stage])
+            if used[stage] + amount > stage_limit:
+                raise BudgetError(
+                    f"{stage} token budget exceeded",
+                    code="stage_budget_exceeded",
+                    diagnostics={
+                        "estimated_input_tokens": estimate.tokens,
+                        "reserved_output_tokens": output_tokens,
+                        "safety_margin": self.safety_margin,
+                        "required_tokens": amount,
+                        "available_tokens": stage_available,
+                        "budget_limit": stage_limit,
+                        "budget_scope": "stage",
+                    },
+                )
             # Both consumed and active synthesis reservations satisfy its reserve.
             protected = (max(0, self.reserve_for_synthesis - used["synthesis"])
                          if stage != "synthesis" else 0)
+            total_available = max(
+                0, self.total - sum(used.values()) - protected)
             if sum(used.values()) + amount + protected > self.total:
-                raise BudgetError("session budget exhausted or synthesis reserve protected")
+                message = "Council total token budget exceeded"
+                if protected > 0:
+                    message += " while preserving the synthesis reserve"
+                raise BudgetError(
+                    message,
+                    code="total_budget_exceeded",
+                    diagnostics={
+                        "estimated_input_tokens": estimate.tokens,
+                        "reserved_output_tokens": output_tokens,
+                        "safety_margin": self.safety_margin,
+                        "required_tokens": amount,
+                        "available_tokens": total_available,
+                        "budget_limit": self.total,
+                        "budget_scope": "total",
+                    },
+                )
             reservation = Reservation(uuid4().hex)
             self._entries[reservation.id] = [stage, amount, "reserved", None]
             return reservation

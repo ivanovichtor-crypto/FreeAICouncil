@@ -1,7 +1,7 @@
-"""Pure rules for the future collective protocol; no AI, DB or runtime activation.
+"""Pure evaluation rules for Protocol v2; no AI or database access.
 
 Scores use an integer 0..100 scale. Two independent votes are the minimum;
-missing votes are never replaced with zero. Catalog evidence is operator supplied.
+missing votes are never replaced with zero.
 """
 from dataclasses import dataclass
 from fractions import Fraction
@@ -10,7 +10,7 @@ from typing import Annotated, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from app.config import CapabilityRating, ModelIdentityEntry, ModelSlot, NonBlank
+from app.config import ModelSlot, NonBlank
 
 
 Score = Annotated[int, Field(strict=True, ge=0, le=100)]
@@ -27,22 +27,6 @@ class ModelIdentity:
     def confirmed(self) -> bool:
         return (isinstance(self.canonical_id, str) and bool(self.canonical_id.strip())
                 and isinstance(self.source, str) and bool(self.source.strip()))
-
-
-def resolve_identity(provider: str, model: str,
-                     catalog: Sequence[ModelIdentityEntry]) -> ModelIdentity:
-    """Use actual response metadata, not the initially configured route.
-
-    Opaque auto routers must stay unknown unless actual metadata resolves to an
-    evidenced entry. No prefix stripping or provider-based guessing is safe.
-    """
-    matches = [e for e in catalog if (e.provider, e.model) == (provider, model)]
-    if len(matches) > 1:
-        raise ValueError("duplicate route identity")
-    if not matches:
-        return ModelIdentity()
-    entry = matches[0]
-    return ModelIdentity(entry.canonical_id, entry.source)
 
 
 def expected_pairs(slots: Sequence[ModelSlot]) -> tuple[tuple[str, str], ...]:
@@ -101,14 +85,14 @@ class Evaluation:
 
 def evaluate(slots: Sequence[ModelSlot], answers: Mapping[str, ModelIdentity],
              reviews: Sequence[ReviewEvidence],
-             ratings: Sequence[CapabilityRating] = (),
+             ratings: Sequence = (),
              task_type: str = "general") -> Evaluation:
     """Evaluate saved evidence, never fabricate missing scores.
 
-    `answers` contains successful generation identities. Reviewer identities are
-    from the review call itself and may differ after fallback. Duplicate pair
+    `answers` contains successful generation identities. Reviewer identities
+    are the pinned model identity recorded for that reviewer. Duplicate pair
     objects are all rejected (not last-write-wins). Equal exact maxima are
-    coequal finalists; ratings and task_type remain accepted for compatibility.
+    coequal finalists; the legacy arguments are accepted without effect.
     """
     pairs = expected_pairs(slots)
     names = [slot.name for slot in slots]

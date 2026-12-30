@@ -9,7 +9,8 @@ from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from .db import (CouncilSession, ExpertResponse, JudgeResponse, utcnow, elapsed_ms,
                  allow_db_cancellation)
-from .ai import AIError
+from .ai import AIError, truncation_state
+from .budget import BUDGET_LIMIT_CODES
 
 
 log = logging.getLogger("council")
@@ -259,8 +260,15 @@ class Orchestrator:
             cohort = load(row.config_snapshot)
             slots = session_slots(row, self.s)
             await db.commit()
-        dispatch = (CollectiveAI(self.s, self.ai, self.sem, cohort=cohort)
-                    if cohort is not None else CollectiveAI(self.s, self.ai, self.sem))
+        from .collective_store import record_attempt
+
+        async def save_attempt(values):
+            await record_attempt(self.sessions, values)
+
+        dispatch = CollectiveAI(
+            self.s, self.ai, self.sem, cohort=cohort,
+            record_attempt=save_attempt, session_id=sid,
+        )
         answers, identities, evidence = {}, {}, []
 
         def identity(result):
@@ -310,8 +318,8 @@ class Orchestrator:
             t = time.monotonic()
             try:
                 await update(self.sessions, ExpertResponse, sid, slot.name, status='running', started_at=utcnow())
-                routes = self.s.available_routes(slot)
-                async with asyncio.timeout(self._remaining(t + self.s.expert_budget)):
+                deadline = t + self.s.expert_budget
+                async with asyncio.timeout(self._remaining(deadline)):
                     system = generation_system(slot.name, self.s.generation_output_tokens)
                     async def received(result):
                         async def save():
@@ -319,6 +327,8 @@ class Orchestrator:
                                 raise AIError('empty_response', 'Empty participant answer')
                             saved = await update(self.sessions, ExpertResponse, sid, slot.name,
                                          status='succeeded', text=result.text.strip(),
+                                         finish_reason=result.finish_reason,
+                                         truncated=truncation_state(result.finish_reason) is True,
                                          finished_at=utcnow(), duration_ms=int((time.monotonic()-t)*1000),
                                          usage={key:getattr(result,key) for key in ('prompt_tokens','completion_tokens','total_tokens','usage_source')},
                                          **metadata(result))
@@ -336,9 +346,9 @@ class Orchestrator:
                                 raise
                             if slot.name not in answers:
                                 answers[slot.name], identities[slot.name] = recovered
-                    await dispatch.generate(routes, 'generation', system, question,
+                    await dispatch.generate(slot.name, 'generation', system, question,
                                             self.s.generation_output_tokens, on_received=received,
-                                            participant=slot.name)
+                                            deadline=deadline)
             except asyncio.CancelledError:
                 raise
             except SQLAlchemyError:
@@ -382,10 +392,11 @@ class Orchestrator:
                         if not recovered:
                             raise
                         saved_batches.add(slot.name)
-                async with asyncio.timeout(self.s.expert_budget):
-                    await dispatch.generate(self.s.available_routes(slot), 'peer_review',
+                deadline = time.monotonic() + self.s.expert_budget
+                async with asyncio.timeout(self._remaining(deadline)):
+                    await dispatch.generate(slot.name, 'peer_review',
                                             review_system(), prompt, self.s.review_output_tokens,
-                                            on_received=received, participant=slot.name)
+                                            on_received=received, deadline=deadline)
             except asyncio.CancelledError:
                 raise
             except SQLAlchemyError:
@@ -393,8 +404,11 @@ class Orchestrator:
                 await update(self.sessions, ReviewBatch, sid, slot.name, status='failed',
                              error_code='storage_error', completed_at=utcnow())
             except (AIError, TimeoutError) as exc:
+                error_code = getattr(exc, 'code', 'timeout')
+                error_message = getattr(exc, 'message', None) or str(exc)
                 await update(self.sessions, ReviewBatch, sid, slot.name, status='failed',
-                             error_code=getattr(exc, 'code', 'timeout'), completed_at=utcnow())
+                             error_code=error_code, error_message=error_message,
+                             completed_at=utcnow())
             except Exception:
                 log.exception('review failure session=%s slot=%s', sid, slot.name)
                 await update(self.sessions, ReviewBatch, sid, slot.name, status='failed',
@@ -415,20 +429,33 @@ class Orchestrator:
         await update(self.sessions, CollectiveResult, sid, status='running')
         failed_answers = await read(self.sessions,ExpertResponse,sid)
         failed_batches = await read(self.sessions,ReviewBatch,sid)
-        budget_limited = any(r.error_code == 'context_budget_exceeded' for r in [*failed_answers,*failed_batches])
+        budget_failure = next(
+            (r for r in [*failed_answers, *failed_batches]
+             if r.error_code in BUDGET_LIMIT_CODES),
+            None,
+        )
+        budget_limited = budget_failure is not None
+        budget_code = budget_failure.error_code if budget_limited else None
+        budget_message = (
+            budget_failure.error_message or 'Council token budget exceeded'
+            if budget_limited else None
+        )
         if evaluation.winner is None:
             if evaluation.reason == 'multiple_finalists':
                 await update(self.sessions, CollectiveResult, sid, synthesis_status='skipped',
                              final_text=None, error_code=None, error_message=None)
                 status = ('completed' if evaluation.status == 'completed'
                           and not local_cancellation and not budget_limited else 'partial')
-                await settle(sid, status, 'context_budget_exceeded' if budget_limited else None,
-                             'Council token budget exceeded' if budget_limited else None, start)
+                await settle(sid, status, budget_code, budget_message, start)
             else:
                 await update(self.sessions, CollectiveResult, sid, synthesis_status='skipped',
                              error_code=evaluation.reason)
-                await settle(sid, None, 'context_budget_exceeded' if budget_limited else evaluation.reason,
-                             'No independently established winner', start)
+                await settle(
+                    sid, None,
+                    budget_code if budget_limited else evaluation.reason,
+                    budget_message if budget_limited else 'No independently established winner',
+                    start,
+                )
             return
         winner = identities[evaluation.winner].canonical_id
         slot = next(slot for slot in slots if slot.name == evaluation.winner)
@@ -446,14 +473,18 @@ class Orchestrator:
                     values.pop('requested_provider', None)
                     values.pop('requested_model', None)
                     await update(self.sessions, CollectiveResult, sid, synthesis_status='succeeded',
-                                 final_text=result.text.strip(), completed_at=utcnow(), **values)
+                                 final_text=result.text.strip(),
+                                 finish_reason=result.finish_reason,
+                                 truncated=truncation_state(result.finish_reason),
+                                 completed_at=utcnow(), **values)
                 await self._persist_answer(save, f'{sid}-synthesis-save')
-            async with asyncio.timeout(self.s.judge_budget):
+            deadline = time.monotonic() + self.s.judge_budget
+            async with asyncio.timeout(self._remaining(deadline)):
                 result = await isolated_dispatch(
-                    lambda: dispatch.generate(self.s.available_routes(slot), 'synthesis',
+                    lambda: dispatch.generate(slot.name, 'synthesis',
                                               synthesis_system(), prompt, self.s.synthesis_output_tokens,
                                               winner=winner, on_received=received,
-                                              participant=slot.name),
+                                              deadline=deadline),
                     f'{sid}-synthesis')
             if isinstance(result, asyncio.CancelledError):
                 # A saved result remains durable even if later accounting was cancelled.
@@ -468,16 +499,18 @@ class Orchestrator:
             if isinstance(result, BaseException):
                 raise result
             await settle(sid, 'completed' if evaluation.status == 'completed' and not local_cancellation else 'partial',
-                               'context_budget_exceeded' if budget_limited else None, None, start)
+                               budget_code, budget_message, start)
         except (AIError, TimeoutError) as exc:
             code = getattr(exc, 'code', 'timeout')
+            message = (getattr(exc, 'message', None)
+                       or 'Corrective synthesis could not complete')
             async with self.sessions() as db:
                 collective = await db.get(CollectiveResult, sid)
                 already_saved = collective.synthesis_status == 'succeeded'
             if not already_saved:
                 await update(self.sessions, CollectiveResult, sid, synthesis_status='failed', error_code=code,
-                             completed_at=utcnow())
-            await settle(sid, 'partial', code, 'Corrective synthesis could not complete', start)
+                             error_message=message, completed_at=utcnow())
+            await settle(sid, 'partial', code, message, start)
 
     @staticmethod
     def _synthesis_input(question, answers, evidence, evaluation):

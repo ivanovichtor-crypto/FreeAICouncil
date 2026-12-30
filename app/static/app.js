@@ -21,6 +21,12 @@ const SYNTHESIS_STATUS_LABELS={
   invalid:'некорректный',
   interrupted:'прерван'
 };
+const ERROR_LABELS={
+  stage_budget_exceeded:'исчерпан бюджет этапа',
+  total_budget_exceeded:'исчерпан общий бюджет консилиума',
+  context_limit_exceeded:'превышен допустимый контекст модели',
+  context_budget_exceeded:'исчерпан бюджет запроса (исторический код)'
+};
 function textValue(value){
   if(typeof value==='string')return value;
   if(typeof value==='number'&&Number.isFinite(value))return String(value);
@@ -41,8 +47,10 @@ function parseJsonField(value,fallback){
 function isTerminalStatus(status){return TERMINAL_STATUSES.includes(status)}
 function errorText(code,message){
   const c=nonEmptyText(code),m=nonEmptyText(message);
-  if(c&&m)return `${c}: ${m}`;
-  return c||m;
+  const label=ERROR_LABELS[c];
+  const title=c?(label?`${label} (${c})`:c):'';
+  if(title&&m)return `${title}: ${m}`;
+  return title||m;
 }
 function appendError(parent,seen,code,message,context){
   const base=errorText(code,message);
@@ -215,6 +223,8 @@ function renderSynthesisSection(root,result){
   else if(status==='interrupted')section.append(el('p','muted','Синтез был прерван.'));
   else if(status==='running')section.append(el('p','muted','Синтез выполняется…'));
   else if(status==='pending')section.append(el('p','muted','Синтез ожидает выполнения.'));
+  if(result.truncated===true)section.append(el('p','meta','Синтез усечён по лимиту выходных токенов.'));
+  else if(result.truncated===null&&status==='succeeded')section.append(el('p','meta','Полнота синтеза неизвестна: провайдер не сообщил finish_reason.'));
   const finalText=typeof result.final_text==='string'?result.final_text:'';
   if(finalText.trim()!=='')section.append(el('div','text',finalText));
   else if(status==='succeeded')section.append(el('p','muted','Текст синтеза отсутствует или пуст.'));
@@ -367,7 +377,7 @@ function renderParticipantsSection(root,d,seen){
     if(actual)meta.push(`фактически ${actual}`);
     if(e.identity_confirmed===true){
       const canonical=nonEmptyText(e.canonical_model_id);
-      meta.push(canonical?`идентичность подтверждена: ${canonical}`:'идентичность подтверждена');
+      meta.push(canonical?`модель слота: ${canonical}`:'модель слота закреплена');
     }
     const summary=el('summary');
     summary.append(el('strong',null,slot),el('span','meta',` — ${meta.join(' · ')}`));
@@ -384,13 +394,8 @@ function renderParticipantsSection(root,d,seen){
     }
     const extra=[];
     if(e.truncated===true)extra.push('ответ усечён');
+    else if(e.truncated===null&&e.status==='succeeded')extra.push('полнота ответа неизвестна');
     if(finiteNumber(e.duration_ms))extra.push(`длительность: ${e.duration_ms} мс`);
-    if(e.identity_confirmed===true){
-      const source=nonEmptyText(e.identity_source);
-      if(source)extra.push(`источник идентичности: ${source}`);
-    }else if(e.identity_confirmed===false&&nonEmptyText(e.status)==='succeeded'){
-      extra.push('идентичность не подтверждена');
-    }
     if(extra.length)body.append(el('p','meta',extra.join(' · ')));
     details.append(body);
     section.append(details);
@@ -399,13 +404,61 @@ function renderParticipantsSection(root,d,seen){
   else if(rendered<experts.length)section.append(el('p','muted','Часть данных участников недоступна.'));
   root.append(section);
 }
+function renderAttemptsSection(root,d,seen){
+  const attempts=Array.isArray(d.attempts)?d.attempts:[];
+  if(!attempts.length)return;
+  const section=el('section','result-block attempts-block');
+  section.append(el('h3',null,`Попытки вызова моделей: ${attempts.length}`));
+  for(const a of attempts){
+    if(!a||typeof a!=='object'||Array.isArray(a))continue;
+    const slot=nonEmptyText(a.expert_slot)||'неизвестный участник';
+    const stage=nonEmptyText(a.stage)||'этап неизвестен';
+    const model=nonEmptyText(a.requested_model)||'модель неизвестна';
+    const number=finiteNumber(a.attempt_number)?String(a.attempt_number):'?';
+    const state=a.succeeded===true?'успешно':'ошибка';
+    const bits=[`${slot} · ${stage} · попытка ${number} · ${state}`,model];
+    if(finiteNumber(a.http_status))bits.push(`HTTP ${a.http_status}`);
+    if(finiteNumber(a.total_tokens))bits.push(`токенов: ${a.total_tokens}`);
+    if(nonEmptyText(a.cost)&&nonEmptyText(a.cost_unit))bits.push(`стоимость: ${nonEmptyText(a.cost)} ${nonEmptyText(a.cost_unit)}`);
+    if(finiteNumber(a.duration_ms))bits.push(`${a.duration_ms} мс`);
+    if(nonEmptyText(a.finish_reason))bits.push(`finish_reason: ${nonEmptyText(a.finish_reason)}`);
+    if(a.consumption_uncertain===true)bits.push('потребление неизвестно');
+    const row=el('div','attempt');
+    row.append(el('p','meta',bits.join(' · ')));
+    const m=a.response_metadata;
+    if(m&&typeof m==='object'&&!Array.isArray(m)){
+      const shape=[];
+      if(finiteNumber(m.choices_count))shape.push(`choices: ${m.choices_count}`);
+      if(typeof m.message_present==='boolean')shape.push(m.message_present?'message есть':'message нет');
+      if(typeof m.content_present==='boolean'){
+        if(!m.content_present)shape.push('content отсутствует');
+        else shape.push(`content: ${nonEmptyText(m.content_type)||'тип неизвестен'}${finiteNumber(m.content_length)?`/${m.content_length}`:''}`);
+      }
+      if(m.reasoning_content_present===true)shape.push('reasoning_content есть');
+      if(m.refusal_present===true)shape.push('refusal есть');
+      if(shape.length)row.append(el('p','meta',shape.join(' · ')));
+      const budget=[];
+      if(finiteNumber(m.estimated_input_tokens))budget.push(`оценка входа: ${m.estimated_input_tokens}`);
+      if(finiteNumber(m.reserved_output_tokens))budget.push(`резерв выхода: ${m.reserved_output_tokens}`);
+      if(finiteNumber(m.safety_margin))budget.push(`запас: ${m.safety_margin}`);
+      if(finiteNumber(m.required_tokens))budget.push(`требуется: ${m.required_tokens}`);
+      if(finiteNumber(m.available_tokens))budget.push(`доступно: ${m.available_tokens}`);
+      if(finiteNumber(m.budget_limit))budget.push(`лимит: ${m.budget_limit}`);
+      if(nonEmptyText(m.budget_scope))budget.push(`область бюджета: ${nonEmptyText(m.budget_scope)}`);
+      if(budget.length)row.append(el('p','meta',budget.join(' · ')));
+    }
+    if(a.error_code||a.error_message)appendError(row,seen,a.error_code,a.error_message,`${slot} / ${stage} / попытка ${number}`);
+    section.append(row);
+  }
+  root.append(section);
+}
 function renderCohort(root,cohort,showWarning=true){
   if(!cohort)return;
   const section=el('section','result-block cohort-block');
   section.append(el('h3',null,`Состав: ${cohort.active_count}/${cohort.total_slots}`));
   if(showWarning&&cohort.warning)section.append(el('p','warnings',cohort.warning));
   section.append(el('p',null,`Активные участники: ${(cohort.active_slots||[]).join(', ')}`));
-  for(const item of cohort.excluded||[])section.append(el('p','excluded',`Не включён: ${item.slot} — ${item.reason==='canonical_identity_collision'?'модель совпадает с другим участником':'нет квалифицированного маршрута'}`));
+  for(const item of cohort.excluded||[])section.append(el('p','excluded',`Не участвует: ${item.slot}`));
   section.append(el('p','meta',`Ожидается рецензий: ${cohort.expected_reviews}`));
   root.append(section);
 }
@@ -413,25 +466,17 @@ let admissionReady=false;
 function readinessExplanation(data){
   const reason=nonEmptyText(data.reason);
   const count=finiteNumber(data.available_count)?String(data.available_count):'0';
-  if(reason==='insufficient_provider_keys')return {
-    reason:'не хватает ключей API: провайдеры с ключами есть менее чем у трёх участников.',
-    hint:'Укажите в .env ключи API как минимум трёх провайдеров из поддерживаемых маршрутов и перезапустите приложение.'
-  };
-  if(reason==='insufficient_route_evidence')return {
-    reason:`квалифицировано ${count} из 4 участников, нужны как минимум три.`,
-    hint:'Пройдите проверку маршрута (probe) и импорт его отчёта (import) для нужных участников — см. README, раздел Quick Start — затем нажмите «Обновить готовность».'
-  };
-  if(reason==='canonical_identity_collision')return {
-    reason:'у разных участников совпадают канонические модели.',
-    hint:'Нужны три разные модели: исправьте canonical_id в MODEL_IDENTITY_CATALOG или добавьте маршрут с другой моделью, затем повторите probe и import и перезапустите приложение.'
+  if(reason==='missing_api_key')return {
+    reason:'не задан TOOKEN_API_KEY.',
+    hint:'Укажите TOOKEN_API_KEY в файле .env и перезапустите приложение.'
   };
   if(reason==='not_ready')return {
     reason:'приложение ещё не завершило запуск.',
     hint:'Подождите несколько секунд и нажмите «Обновить готовность».'
   };
   return {
-    reason:`квалифицировано ${count} из 4. Нужны как минимум три независимых участника с квалифицированными маршрутами.`,
-    hint:'Проверьте ключи API и свидетельства маршрутов — см. README, раздел Quick Start.'
+    reason:`готово участников: ${count} из 4.`,
+    hint:'Проверьте встроенную конфигурацию и файл .env.'
   };
 }
 async function refreshReadiness(){
@@ -472,6 +517,7 @@ function renderCollectiveView(root,d){
     renderReviewCoverageSection(root,d,null,seen);
   }
   renderParticipantsSection(root,d,seen);
+  renderAttemptsSection(root,d,seen);
 }
 function render(d){
   d=d&&typeof d==='object'?d:{};

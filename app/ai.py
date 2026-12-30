@@ -1,12 +1,17 @@
-
+"""Single Tooken Provider client for the four fixed council models."""
 import asyncio
 import math
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 from typing import Protocol
 
-from . import fingerprint as route_fingerprint
-from .config import ModelRoute, Settings
+import httpx
+
+from .config import TOOKEN_API_BASE, TOOKEN_CHAT_PATH
 
 
 @dataclass
@@ -14,7 +19,6 @@ class AIResult:
     text: str
     provider: str | None
     model: str | None
-    # provider/model above retain the legacy display fallback, not identity evidence.
     requested_provider: str | None = None
     requested_model: str | None = None
     actual_provider: str | None = None
@@ -28,8 +32,12 @@ class AIResult:
     usage_source: str = "unavailable"
     latency_ms: float | None = None
     finish_reason: str | None = None
+    response_id: str | None = None
+    response_metadata: dict | None = None
     http_status: int | None = None
     usage_details: dict | None = None
+    cost: str | None = None
+    cost_unit: str | None = None
 
 
 _SAFE_USAGE_DETAIL_FIELDS = {
@@ -43,15 +51,32 @@ _SAFE_USAGE_DETAIL_FIELDS = {
 }
 
 
-def safe_usage_details(value) -> dict:
-    """Keep only documented, nonnegative-integer usage detail metadata.
+_KNOWN_FINISH_REASONS = frozenset({
+    "stop",
+    "length",
+    "content_filter",
+    "tool_calls",
+    "function_call",
+})
 
-    Provider responses may contain arbitrary extra keys.  Only an explicit
-    allowlist with an expected type is ever persisted in diagnostics.
-    """
+
+def truncation_state(finish_reason):
+    """Return True/False for a recognised terminal reason, else None."""
+    if finish_reason == "length":
+        return True
+    if finish_reason in _KNOWN_FINISH_REASONS:
+        return False
+    return None
+
+
+def safe_usage_details(value) -> dict:
+    """Keep only documented, nonnegative-integer usage details."""
     if not isinstance(value, Mapping):
         return {}
     result = {}
+    reasoning_tokens = value.get("reasoning_tokens")
+    if type(reasoning_tokens) is int and reasoning_tokens >= 0:
+        result["reasoning_tokens"] = reasoning_tokens
     for detail_name, allowed_fields in _SAFE_USAGE_DETAIL_FIELDS.items():
         details = value.get(detail_name)
         if not isinstance(details, Mapping):
@@ -68,48 +93,6 @@ def safe_usage_details(value) -> dict:
     return result
 
 
-def response_metadata(response, route, catalog):
-    """FreeLM 0.5.2: raw preserves missing/invalid usage; Usage does not."""
-    from .reviews import resolve_identity
-
-    def nonblank(value):
-        return value if isinstance(value, str) and value.strip() else None
-
-    provider = nonblank(getattr(response, "provider", None))
-    raw = getattr(response, "raw", None)
-    raw = raw if isinstance(raw, dict) else {}
-    # Read the provider's JSON, never the requested route or an alias guess.
-    model = nonblank(raw.get("model"))
-    identity = resolve_identity(provider, model, catalog)
-    metadata = dict(
-        requested_provider=route.provider, requested_model=route.model,
-        actual_provider=provider, actual_model=model,
-        canonical_model_id=identity.canonical_id,
-        identity_confirmed=identity.confirmed,
-        identity_source=(identity.source if identity.confirmed else
-                         "provider_response" if model else "unknown"),
-        usage_source="unavailable",
-    )
-    usage = raw.get("usage")
-    if usage is not None:
-        names = ("prompt_tokens", "completion_tokens", "total_tokens")
-        if (isinstance(usage, dict) and any(k in usage for k in names)
-                and all(type(usage[k]) is int and usage[k] >= 0
-                        for k in names if k in usage)
-                and not ("total_tokens" in usage and any(
-                    usage["total_tokens"] < usage[k]
-                    for k in ("prompt_tokens", "completion_tokens") if k in usage))
-                and not (all(k in usage for k in names)
-                         and usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"])):
-            metadata.update({k: usage.get(k) for k in names})
-            details = safe_usage_details(usage)
-            metadata["usage_details"] = details or None
-            metadata["usage_source"] = "provider_response"
-        else:
-            metadata["usage_source"] = "invalid"
-    return metadata
-
-
 class AIError(Exception):
     def __init__(
         self,
@@ -118,420 +101,339 @@ class AIError(Exception):
         *,
         dispatched=None,
         provider_status=None,
+        retryable=False,
+        retry_after=None,
+        latency_ms=None,
+        metadata=None,
     ):
         self.code = code
         self.message = message
-        # None is unknown and therefore charged conservatively. False is set
-        # only for failures proven to occur before the provider request begins.
+        # None is unknown and is charged conservatively. False is reserved for
+        # failures proven to occur before the request could be sent.
         self.dispatched = dispatched
         self.provider_status = (
             provider_status
             if type(provider_status) is int and provider_status >= 0
             else None
         )
+        self.retryable = bool(retryable)
+        self.retry_after = retry_after if (
+            type(retry_after) in (int, float)
+            and math.isfinite(float(retry_after))
+            and retry_after >= 0
+        ) else None
+        self.latency_ms = latency_ms
+        # Only fields produced by the client's safe response summary belong here.
+        self.metadata = dict(metadata) if isinstance(metadata, Mapping) else {}
         super().__init__(message)
 
 
-def request_messages(system, prompt):
-    """Build the exact OpenAI-chat request messages used by this adapter."""
-    roles = route_fingerprint.request_message_roles()
+def request_messages(system: str, prompt: str):
+    """The exact two-message OpenAI-compatible request used by every model."""
     return [
-        {"role": role, "content": content}
-        for role, content in zip(roles, (system, prompt), strict=True)
+        {"role": "system", "content": system},
+        {"role": "user", "content": prompt},
     ]
 
 
-def request_parameters(route, max_tokens):
-    """Build the model/sampling parameters for one provider request."""
-    return {
-        "model": route.model,
-        "max_tokens": max_tokens,
-        "temperature": route_fingerprint.request_temperature(),
+def claim_cost(payload: Mapping):
+    """Return an explicitly labelled gateway credit value when it is safe."""
+    platform = payload.get("platform")
+    if not isinstance(platform, Mapping):
+        return None, None
+    value = platform.get("credits_consumed")
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None, None
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None, None
+    if not amount.is_finite() or amount < 0:
+        return None, None
+    return str(amount), "credits"
+
+
+def _retry_after(response):
+    raw = response.headers.get("Retry-After")
+    if raw is None:
+        return None
+    value = raw.strip()
+    try:
+        seconds = float(value)
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+        return None
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _error_for_status(response):
+    status = response.status_code
+    retry_after = _retry_after(response)
+    if status == 429:
+        return AIError("rate_limited", "AI gateway rate limit exceeded",
+                       dispatched=True, provider_status=status, retryable=True,
+                       retry_after=retry_after)
+    if status in {500, 502, 503, 504}:
+        return AIError("provider_unavailable", "AI gateway is temporarily unavailable",
+                       dispatched=True, provider_status=status, retryable=True,
+                       retry_after=retry_after)
+    if status in {401, 403}:
+        code = "authentication_failed"
+        message = "AI gateway rejected the API key"
+    elif status == 402:
+        code = "insufficient_credits"
+        message = "AI gateway account has insufficient credits"
+    elif status == 404:
+        code = "model_unavailable"
+        message = "The configured model is unavailable"
+    elif status == 400 or status == 422:
+        code = "invalid_request"
+        message = "AI gateway rejected the request"
+    else:
+        code = "provider_error"
+        message = "AI gateway request failed"
+    return AIError(code, message, dispatched=True, provider_status=status,
+                   retryable=False)
+
+
+def _usage_metadata(payload):
+    usage = payload.get("usage")
+    values = {
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "total_tokens": None,
+        "usage_source": "unavailable",
+        "usage_details": None,
+    }
+    if usage is None:
+        return values
+    names = ("prompt_tokens", "completion_tokens", "total_tokens")
+    valid = (
+        isinstance(usage, Mapping)
+        and any(name in usage for name in names)
+        and all(type(usage[name]) is int and usage[name] >= 0
+                for name in names if name in usage)
+        and not ("total_tokens" in usage and any(
+            usage["total_tokens"] < usage[name]
+            for name in ("prompt_tokens", "completion_tokens") if name in usage))
+        and not (all(name in usage for name in names)
+                 and usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"])
+    )
+    if not valid:
+        values["usage_source"] = "invalid"
+        return values
+    values.update({name: usage.get(name) for name in names})
+    details = safe_usage_details(usage)
+    values["usage_details"] = details or None
+    values["usage_source"] = "provider_response"
+    return values
+
+
+def _safe_text_value(value, max_length):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value[:max_length] if value else None
+
+
+def _value_type(value):
+    if value is None:
+        return "null"
+    return type(value).__name__
+
+
+def _message_field_summary(message, name):
+    present = isinstance(message, Mapping) and name in message
+    value = message.get(name) if present else None
+    summary = {
+        f"{name}_present": present,
+        f"{name}_type": _value_type(value) if present else None,
+        f"{name}_length": (len(value) if isinstance(value, str) else None),
+        f"{name}_nonblank": (bool(value.strip())
+                             if isinstance(value, str) else None),
+    }
+    if isinstance(value, list):
+        parts = value[:1000]
+        types = sorted({_value_type(part) for part in parts})[:20]
+        kinds = sorted({
+            kind for part in parts if isinstance(part, Mapping)
+            for kind in [_safe_text_value(part.get("type"), 40)] if kind
+        })[:20]
+        text_length = 0
+        has_text = False
+        for part in parts:
+            text = part if isinstance(part, str) else (
+                part.get("text") if isinstance(part, Mapping) else None)
+            if isinstance(text, str):
+                text_length += len(text)
+                has_text = has_text or bool(text.strip())
+        summary.update({
+            f"{name}_item_count": len(value),
+            f"{name}_items_scanned": len(parts),
+            f"{name}_item_types": types,
+            f"{name}_part_kinds": kinds,
+            f"{name}_has_text_part": has_text,
+            f"{name}_text_length": text_length,
+        })
+    return summary
+
+
+def _response_diagnostics(payload, message, usage):
+    """Small, content-free response summary safe to persist on success/failure."""
+    choices = payload.get("choices")
+    summary = {
+        "choices_count": len(choices) if isinstance(choices, list) else None,
+        "message_present": isinstance(message, Mapping),
+        "usage_details": usage.get("usage_details"),
+    }
+    for field in ("content", "refusal", "reasoning_content"):
+        summary.update(_message_field_summary(message, field))
+    return summary
+
+
+def _response_details(payload):
+    """Extract safe metadata plus the objects needed for assistant-text validation."""
+    choices = payload.get("choices")
+    first = choices[0] if isinstance(choices, list) and choices else None
+    message = first.get("message") if isinstance(first, Mapping) else None
+    usage = _usage_metadata(payload)
+    cost, cost_unit = claim_cost(payload)
+    returned_model = _safe_text_value(payload.get("model"), 150)
+    response_id = _safe_text_value(payload.get("id"), 200)
+    finish_reason = _safe_text_value(
+        first.get("finish_reason") if isinstance(first, Mapping) else None, 80)
+    diagnostics = _response_diagnostics(payload, message, usage)
+    return message, usage, {
+        "actual_model": returned_model,
+        "response_id": response_id,
+        "finish_reason": finish_reason,
+        "prompt_tokens": usage["prompt_tokens"],
+        "completion_tokens": usage["completion_tokens"],
+        "total_tokens": usage["total_tokens"],
+        "usage_source": usage["usage_source"],
+        "cost": cost,
+        "cost_unit": cost_unit,
+        "response_metadata": diagnostics,
     }
 
 
 class AIClient(Protocol):
-    async def generate(
-        self,
-        routes: tuple[ModelRoute, ...],
-        settings: Settings,
-        system: str,
-        prompt: str,
-        max_tokens: int,
-    ) -> AIResult:
+    async def generate(self, model, system, prompt, max_tokens) -> AIResult:
         ...
 
     async def close(self) -> None:
         ...
 
 
-class FreeLMClient:
-    """Low-level transport adapter over FreeLM.
+class TookenClient:
+    """One shared HTTP transport; retries belong to the council dispatcher."""
 
-    This is not an authorized council-dispatch API: it applies no collective
-    qualification, participant binding, output-capacity gate, budget
-    reservation or synthesis-winner check. Application orchestration must call
-    only ``CollectiveAI.generate``; direct transport calls bypass evidence and
-    policy controls.
-    """
-
-    def __init__(self):
-        self.provider_classes = None
-
-    async def probe(self, route, settings, system, prompt, max_tokens):
-        """Run one Stage 6.8 diagnostic attempt through the pinned adapter.
-
-        This is not council dispatch: it performs exactly one route with no
-        fallback, retry, qualification or budget policy. The qualification CLI
-        is the only intended caller.
-        """
-        try:
-            return await self._try_route(
-                route, settings, system, prompt, max_tokens
-            )
-        except AIError:
-            raise
-        except Exception as exc:
-            # FreeLM may raise NoProvidersAvailable after a provider HTTP
-            # error. Normalize it exactly like the application transport
-            # boundary does, retaining only the status/classification.
-            raise AIError(
-                self._classify_error(exc),
-                "AI provider request failed",
-                provider_status=self._provider_status(exc),
-            ) from exc
-
-    def _load_providers(self):
-        if self.provider_classes is None:
-            from freelm import (
-                Groq,
-                OpenRouter,
-                CloudflareWorkersAI,
-                ZAI,
-                Kilo,
-            )
-
-            self.provider_classes = {
-                "groq": Groq,
-                "openrouter": OpenRouter,
-                "cloudflare": CloudflareWorkersAI,
-                "zai": ZAI,
-                "kilo": Kilo,
-            }
-
-        return self.provider_classes
-
-    def _make_provider(self, route, settings):
-        classes = self._load_providers()
-        provider_class = classes.get(route.provider)
-
-        if provider_class is None:
-            raise AIError(
-                "unknown_provider",
-                "Unknown AI provider",
-            )
-
-        api_key = (
-            getattr(settings, route.key_name, "")
-            if route.key_name
-            else ""
+    def __init__(self, api_key="", *, timeout=60.0, transport=None):
+        self._api_key = api_key or ""
+        self._owns_client = True
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout),
+            transport=transport,
         )
 
-        # FreeLM 0.5.2 otherwise enables live /models discovery by default for
-        # some providers, which can await network work before the chat POST.
-        # Pin only the exact configured model and disable discovery explicitly.
-        from freelm import ModelSpec
+    async def generate(self, model, system, prompt, max_tokens) -> AIResult:
+        if not self._api_key.strip():
+            raise AIError("missing_api_key", "TOOKEN_API_KEY is not configured",
+                          dispatched=False)
+        if not isinstance(model, str) or not model.strip():
+            raise AIError("invalid_model", "A fixed model ID is required", dispatched=False)
+        if type(max_tokens) is not int or max_tokens < 1:
+            raise AIError("invalid_max_tokens", "max_tokens must be a positive integer",
+                          dispatched=False)
+        if not isinstance(system, str) or not isinstance(prompt, str):
+            raise AIError("invalid_messages", "System and user messages must be text",
+                          dispatched=False)
 
-        provider_options = {
-            "discover": False,
-            "models": (ModelSpec(route.model, ("chat",)),),
+        body = {
+            "model": model,
+            "messages": request_messages(system, prompt),
+            "max_tokens": max_tokens,
+            "temperature": 0.2,
+            "stream": False,
         }
-
-        if route.provider == "kilo":
-            return (
-                provider_class(api_key, **provider_options)
-                if api_key
-                else provider_class(**provider_options)
-            )
-
-        if route.provider == "cloudflare":
-            account_id = getattr(
-                settings,
-                route.account_id_key,
-                "",
-            )
-            return provider_class(
-                api_key,
-                account_id=account_id,
-                **provider_options,
-            )
-
-        return provider_class(api_key, **provider_options)
-
-    @staticmethod
-    def _register_request_hook(http_client, hook):
-        """Install the mandatory dispatch-observation hook or fail closed."""
+        started = time.monotonic()
         try:
-            event_hooks = getattr(http_client, "event_hooks", None)
-            if not isinstance(event_hooks, Mapping):
-                raise TypeError("HTTPX event_hooks is not a mapping")
-            request_hooks = event_hooks["request"]
-            append = getattr(request_hooks, "append", None)
-            if not callable(append):
-                raise TypeError("HTTPX request hooks do not support append")
-            append(hook)
-            if hook not in event_hooks["request"]:
-                raise RuntimeError("HTTPX request hook was not registered")
-        except Exception as exc:
-            raise AIError(
-                "transport_hook_unavailable",
-                "HTTPX request hook registration failed",
-                dispatched=False,
-            ) from exc
-
-    @staticmethod
-    def _classify_error(exc):
-        from freelm.errors import (
-            AuthError,
-            NoProvidersAvailable,
-            ProviderError,
-            RateLimited,
-            Transient,
-        )
-
-        def classify_single(error):
-            if isinstance(error, AuthError):
-                return "authentication_failed"
-
-            if isinstance(error, RateLimited):
-                return "rate_limited"
-
-            if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
-                return "timeout"
-
-            # FreeLM 0.5.2 marks HTTPX/call timeouts explicitly; status=0
-            # alone also covers non-timeout transport failures.
-            if (isinstance(error, Transient) and error.status == 0
-                    and error.message.startswith("timeout:")):
-                return "timeout"
-
-            if isinstance(error, ProviderError):
-                if error.status in (401, 403):
-                    return "authentication_failed"
-                if error.status == 429:
-                    return "rate_limited"
-                if error.status >= 500:
-                    return "provider_unavailable"
-
-            return None
-
-        if isinstance(exc, NoProvidersAvailable):
-            # Последняя попытка лучше всего отражает итоговую ошибку.
-            for _, nested_error in reversed(exc.attempts):
-                result = classify_single(nested_error)
-                if result:
-                    return result
-
-            return "provider_error"
-
-        return classify_single(exc) or "provider_error"
-
-    @staticmethod
-    def _provider_status(exc):
-        """Best-effort HTTP status for diagnostics; never expose response text."""
-
-        def status_of(error):
-            value = getattr(error, "status", None)
-            return value if type(value) is int and value >= 0 else None
-
-        status = status_of(exc)
-        if status is not None:
-            return status
-        attempts = getattr(exc, "attempts", None)
-        if isinstance(attempts, (list, tuple)):
-            for _, nested in reversed(attempts):
-                status = status_of(nested)
-                if status is not None:
-                    return status
-        return None
-
-    @staticmethod
-    def _register_response_observer(http_client, hook):
-        """Observe the HTTP status without changing dispatch or failing a call."""
-        try:
-            event_hooks = getattr(http_client, "event_hooks", None)
-            if not isinstance(event_hooks, Mapping):
-                return False
-            response_hooks = event_hooks["response"]
-            append = getattr(response_hooks, "append", None)
-            if not callable(append):
-                return False
-            append(hook)
-            return hook in event_hooks["response"]
-        except Exception:
-            return False
-
-    async def _try_route(
-        self,
-        route,
-        settings,
-        system,
-        prompt,
-        max_tokens,
-    ):
-        dispatched = False
-        http_status = None
-
-        async def observe_chat_post(request):
-            nonlocal dispatched
-            if (request.method == "POST"
-                    and request.url.path.endswith("/chat/completions")):
-                dispatched = True
-
-        async def observe_chat_response(response):
-            nonlocal http_status
-            request = getattr(response, "request", None)
-            if (request is not None
-                    and getattr(request, "method", None) == "POST"
-                    and getattr(getattr(request, "url", None), "path", "").endswith(
-                        "/chat/completions"
-                    )):
-                status = getattr(response, "status_code", None)
-                if type(status) is int:
-                    http_status = status
-
-        try:
-            from freelm import AsyncFreeLLM
-
-            provider = self._make_provider(route, settings)
-
-            client = AsyncFreeLLM(
-                [provider],
-                strategy="priority",
-                hedge=False,
-                max_attempts=1,
-                timeout=60,
+            response = await self._client.post(
+                TOOKEN_API_BASE + TOOKEN_CHAT_PATH,
+                headers={"Authorization": f"Bearer {self._api_key}"},
+                json=body,
             )
-
-            async with client:
-                # The fixed provider above has discover=False and one pinned
-                # model, so FreeLM's discovery pass is empty and does not yield
-                # before the chat POST. FreeLM 0.5.2 creates its httpx client in
-                # __aenter__; register the actual transport boundary hook
-                # before any chat request can be sent. A missing or unusable
-                # hook is a pre-dispatch failure, never a silent best effort.
-                http_client = getattr(client, "_client", None)
-                self._register_request_hook(http_client, observe_chat_post)
-                # Status is diagnostic metadata only; a missing response hook
-                # must not change dispatch or accounting behavior.
-                self._register_response_observer(http_client, observe_chat_response)
-                response = await client.chat(
-                    request_messages(system, prompt),
-                    **request_parameters(route, max_tokens),
-                )
-        except asyncio.CancelledError as exc:
-            # Preserve the exact cancellation. Only a cancellation proven to
-            # happen before the chat POST may release the budget reservation.
-            if not dispatched:
-                exc._budget_pre_dispatch = True
+        except httpx.TimeoutException:
+            raise AIError("timeout", "AI gateway request timed out", dispatched=True,
+                          retryable=True) from None
+        except httpx.TransportError:
+            raise AIError("network_error", "AI gateway connection failed",
+                          dispatched=True, retryable=True) from None
+        except httpx.HTTPError:
+            raise AIError("transport_error", "AI gateway transport failed",
+                          dispatched=True) from None
+        except asyncio.CancelledError:
             raise
-        except Exception as exc:
-            provider_status = self._provider_status(exc)
-            if dispatched:
-                # Once the chat POST hook fired, never let an exception weaken
-                # accounting by claiming it was a pre-dispatch failure.
-                if isinstance(exc, AIError):
-                    if exc.dispatched is False:
-                        exc.dispatched = None
-                    if exc.provider_status is None:
-                        exc.provider_status = provider_status
-                raise
-            # The hook is the actual transport boundary. No POST was observed,
-            # so this is a proven pre-dispatch failure regardless of any stale
-            # dispatched flag on an exception raised during preparation.
-            if isinstance(exc, AIError):
-                exc.dispatched = False
-                if exc.provider_status is None:
-                    exc.provider_status = provider_status
-                raise
-            raise AIError(
-                self._classify_error(exc),
-                "AI provider request failed",
-                dispatched=False,
-                provider_status=provider_status,
-            ) from exc
 
-        answer = (response.text or "").strip()
-
-        if not answer:
-            raise AIError(
-                "empty_response",
-                "Provider returned an empty response",
-                provider_status=http_status,
-            )
-
-        choices = getattr(response, "choices", None)
-        finish_reason = None
-        if isinstance(choices, (list, tuple)) and choices:
-            candidate = getattr(choices[0], "finish_reason", None)
-            if isinstance(candidate, str) and candidate.strip():
-                finish_reason = candidate
-        latency_ms = getattr(response, "latency_ms", None)
-        if (type(latency_ms) not in (int, float)
-                or not math.isfinite(float(latency_ms))):
-            latency_ms = None
-
-        return AIResult(
-            text=answer,
-            provider=getattr(response, "provider", None) or route.provider,
-            model=getattr(response, "model", None) or route.model,
-            latency_ms=latency_ms,
-            finish_reason=finish_reason,
-            http_status=http_status,
-            **response_metadata(response, route, settings.model_identity_catalog),
-        )
-
-    async def generate(
-        self,
-        routes,
-        settings,
-        system,
-        prompt,
-        max_tokens,
-    ):
-        """Low-level transport call only; not authorized for council dispatch."""
-        if not routes:
-            raise AIError(
-                "provider_unavailable",
-                "No configured provider routes",
-            )
-
-        last_error = None
-
-        for route in routes:
+        latency_ms = (time.monotonic() - started) * 1000
+        if not response.is_success:
+            error = _error_for_status(response)
             try:
-                return await self._try_route(
-                    route,
-                    settings,
-                    system,
-                    prompt,
-                    max_tokens,
-                )
+                error_payload = response.json()
+            except ValueError:
+                error_payload = None
+            if isinstance(error_payload, Mapping):
+                _, _, error.metadata = _response_details(error_payload)
+            error.latency_ms = latency_ms
+            raise error
+        try:
+            payload = response.json()
+        except ValueError:
+            raise AIError("invalid_response", "AI gateway returned invalid JSON",
+                          dispatched=True, provider_status=response.status_code,
+                          latency_ms=latency_ms) from None
+        if not isinstance(payload, Mapping):
+            raise AIError("invalid_response", "AI gateway returned an invalid response",
+                          dispatched=True, provider_status=response.status_code,
+                          latency_ms=latency_ms)
 
-            except AIError as exc:
-                last_error = exc
-
-            except Exception as exc:
-                last_error = AIError(
-                    self._classify_error(exc),
-                    "AI provider request failed",
-                    provider_status=self._provider_status(exc),
-                )
-
-        if last_error:
-            raise last_error
-
-        raise AIError()
+        message, usage_metadata, response_metadata = _response_details(payload)
+        text = message.get("content") if isinstance(message, Mapping) else None
+        if not isinstance(text, str) or not text.strip():
+            raise AIError("invalid_response", "AI gateway returned no assistant text",
+                          dispatched=True, provider_status=response.status_code,
+                          latency_ms=latency_ms, metadata=response_metadata)
+        return AIResult(
+            text=text.strip(),
+            provider="tooken",
+            model=response_metadata["actual_model"],
+            requested_provider="tooken",
+            requested_model=model,
+            actual_provider="tooken",
+            actual_model=response_metadata["actual_model"],
+            # The participant is defined by the model ID pinned in code, not by
+            # an optional display name returned by the gateway.
+            identity_source="fixed_tooken_model",
+            canonical_model_id=model,
+            identity_confirmed=True,
+            latency_ms=latency_ms,
+            finish_reason=response_metadata["finish_reason"],
+            response_id=response_metadata["response_id"],
+            response_metadata=response_metadata["response_metadata"],
+            http_status=response.status_code,
+            cost=response_metadata["cost"],
+            cost_unit=response_metadata["cost_unit"],
+            **usage_metadata,
+        )
 
     async def close(self):
-        return None
+        if self._owns_client:
+            await self._client.aclose()

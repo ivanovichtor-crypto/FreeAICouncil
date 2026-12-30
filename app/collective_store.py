@@ -86,6 +86,19 @@ async def _save_usage(db, sid, slot, usage):
             '$.usage_' + slot, func.json(json.dumps(usage)))))
 
 
+async def record_attempt(sessions, values):
+    """Persist one transport attempt without ever retrying the model call."""
+    from .collective_db import ModelCallAttempt
+    values = dict(values)
+    metadata = values.get("response_metadata")
+    if metadata is not None and not isinstance(metadata, str):
+        values["response_metadata"] = json.dumps(
+            metadata, ensure_ascii=False, separators=(",", ":"))
+    async with sessions() as db:
+        db.add(ModelCallAttempt(**values))
+        await db.commit()
+
+
 async def read(sessions, model, sid):
     async with sessions() as db:
         return list((await db.scalars(select(model).where(model.session_id == sid))).all())
